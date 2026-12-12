@@ -1,8 +1,8 @@
 # PEP 9999 — Type Functions via `TypeForm`-Returning `__class_getitem__`
 
-*Draft — not submitted. This document is a design draft in PEP structure; it is
-written in Markdown for review and should be converted to reStructuredText
-before submission.*
+*Draft — not submitted. This Markdown file is the working copy;
+`pep-type-functions-draft.rst` is generated from it by `tools/md2rst.py` and is
+the file that would be submitted to the `python/peps` repository.*
 
 | Field | Value |
 | --- | --- |
@@ -45,9 +45,9 @@ generate large, combinatorial stubs.
 
 At runtime, `A[X]` already means `A.__class_getitem__(X)` (PEP 560), and
 libraries use this hook extensively (pydantic, SQLAlchemy, attrs, cattrs, and
-others). PEP 747 (`TypeForm`) now provides a way to describe the type of a type
-expression, which makes it possible to write the *signature* of a type-level
-function:
+others). PEP 747 (`TypeForm`) is Final and available since Python 3.15; it
+provides a way to describe the type of a type expression, which makes it
+possible to write the *signature* of a type-level function:
 
 ```python
 @classmethod
@@ -664,8 +664,9 @@ recommended arrangement in "Definition order" and reports an error when a
 signature is not analyzed yet. A core implementation would defer instead.
 
 The plugin is evidence that the rule is implementable; a PEP needs a core
-implementation in at least one major checker (and ideally a second). PEP 747's
-mypy and Pyright implementations provide the necessary `TypeForm` foundation.
+implementation in at least one major checker (and ideally a second). PEP 747 is
+Final and already implemented by both mypy and Pyright, so the `TypeForm`
+foundation exists; what this PEP adds is the evaluation rule on top of it.
 
 ## Rejected Ideas
 

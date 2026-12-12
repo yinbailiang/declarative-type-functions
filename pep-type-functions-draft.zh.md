@@ -37,8 +37,9 @@ Python 的类型系统已经包含若干由检查器定义的特殊形式，例�
 的变换时，它要么依赖检查器插件（无法跨检查器工作），要么生成大量组合爆炸的桩文件。
 
 在运行时，`A[X]` 已经表示 `A.__class_getitem__(X)`（PEP 560），各库广泛使用这一钩子
-（pydantic、SQLAlchemy、attrs、cattrs 等）。PEP 747（`TypeForm`）如今提供了描述类型
-表达式之类型的手段，从而可以写出类型级函数的*签名*：
+（pydantic、SQLAlchemy、attrs、cattrs 等）。PEP 747（`TypeForm`）已是 Final，自
+Python 3.15 起可用；它提供了描述类型表达式之类型的手段，从而可以写出类型级函数的
+*签名*：
 
 ```python
 @classmethod
@@ -561,8 +562,8 @@ If[IsZero[Succ[Zero]], int, str]   # str
 完成分析时它会报错。核心实现应当改为推迟。
 
 该插件是该规则可实现性的证据；而一个 PEP 需要在至少一个主流检查器中提供核心实现
-（理想情况下还应有第二个）。PEP 747 在 mypy 与 Pyright 中的实现提供了必要的
-`TypeForm` 基础。
+（理想情况下还应有第二个）。PEP 747 已是 Final，且 mypy 与 Pyright 都已实现，因此
+`TypeForm` 基础已经就位；本 PEP 增加的是其上的**求值规则**。
 
 ## 被否决的想法
 

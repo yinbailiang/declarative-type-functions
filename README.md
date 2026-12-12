@@ -35,7 +35,11 @@ uv run ruff check
   expected to fail). `peano.py` / `cond.py` / `shapes.py` hold the type
   functions they exercise: numerals, predicates, and one function per result
   shape.
-- `pep-type-functions-draft.md` / `.zh.md` — the PEP draft
+- `pep-type-functions-draft.md` / `.zh.md` — the PEP draft (English / Chinese
+  working copies)
+- `pep-type-functions-draft.rst` — the same draft in PEP 12 form, regenerated
+  with `python tools/md2rst.py pep-type-functions-draft.md
+  pep-type-functions-draft.rst`
 
 ## Limitations
 
