@@ -1,8 +1,12 @@
-# Declarative type functions (prototype)
+# Declarative type functions (DTF) prototype
 
 A mypy plugin implementing the design in
 [`pep-type-functions-draft.md`](pep-type-functions-draft.md) (Chinese working
 copy: [`pep-type-functions-draft.zh.md`](pep-type-functions-draft.zh.md)).
+
+The package is distributed as `declarative-type-functions`; the import package
+is `declarativetypefunctions`. Prebuilt wheels and source archives are
+published in the [releases](https://github.com/yinbailiang/DeclarativeTypeFunctions/releases).
 
 A **type function** is any class whose `__class_getitem__` overloads return
 `TypeForm[R]`. In a type position, `C[X1, ..., Xn]` is replaced by `R` after the

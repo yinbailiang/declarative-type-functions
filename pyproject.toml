@@ -1,7 +1,7 @@
 [project]
-name = "declarativetypefunctions"
+name = "declarative-type-functions"
 version = "0.1.0"
-description = "Add your description here"
+description = "Declarative type functions for Python static type checkers (PEP 9999 prototype)"
 readme = "README.md"
 authors = [
     { name = "yinbailiang", email = "yinbailiang@foxmail.com" }
@@ -12,6 +12,9 @@ dependencies = [
     "pyright>=1.1.414",
     "ruff>=0.17.7",
 ]
+
+[project.urls]
+Repository = "https://github.com/yinbailiang/DeclarativeTypeFunctions"
 
 [tool.mypy]
 plugins = ["declarativetypefunctions.plugin"]
@@ -34,3 +37,8 @@ reportMissingTypeStubs = "none"
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
+
+# The distribution is named "declarative-type-functions", but the import
+# package keeps the compact spelling.
+[tool.uv.build-backend]
+module-name = "declarativetypefunctions"
