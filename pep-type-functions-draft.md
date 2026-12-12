@@ -1,0 +1,570 @@
+# PEP 9999 — Type Functions via `TypeForm`-Returning `__class_getitem__`
+
+*Draft — not submitted. This document is a design draft in PEP structure; it is
+written in Markdown for review and should be converted to reStructuredText
+before submission.*
+
+| Field | Value |
+| --- | --- |
+| PEP | 9999 (placeholder) |
+| Title | Type Functions via `TypeForm`-Returning `__class_getitem__` |
+| Author | yin_bailiang (draft) |
+| Sponsor | TBD |
+| Discussions-To | TBD |
+| Status | Draft |
+| Type | Standards Track |
+| Topic | Typing |
+| Requires | PEP 560, PEP 646, PEP 695, PEP 747 |
+| Created | 2026-12-13 |
+| Python-Version | 3.16 (provisional; type-checker-only semantics) |
+
+## Abstract
+
+This PEP defines the static meaning of subscripting a class in a type expression
+(`A[X1, ..., Xn]`), provided the selected `__class_getitem__` overload is
+annotated to return `TypeForm[R]`. For such classes — called **type function
+classes** — the subscription denotes `R` after substituting the declared
+pattern bindings. This lets libraries define type-level functions, including
+variadic maps over tuples, without introducing higher-kinded types and without
+executing user code at type-check time.
+
+The feature is declarative: a type checker matches the declared overload
+patterns and substitutes type arguments; it never calls the runtime
+implementation. Evaluation in this version is **ground**: it is performed only
+when every type argument is concrete. Applications with open type variables
+stay opaque (or produce a diagnostic); symbolic evaluation is explicitly out of
+scope for this PEP.
+
+## Motivation
+
+Python's type system already contains several checker-defined special forms,
+such as `Annotated`, `Literal`, `ClassVar`, `Required` and `ReadOnly`. Libraries
+cannot define new ones. When a library needs a type-level transformation, it
+must either rely on a checker plugin (which does not work across checkers) or
+generate large, combinatorial stubs.
+
+At runtime, `A[X]` already means `A.__class_getitem__(X)` (PEP 560), and
+libraries use this hook extensively (pydantic, SQLAlchemy, attrs, cattrs, and
+others). PEP 747 (`TypeForm`) now provides a way to describe the type of a type
+expression, which makes it possible to write the *signature* of a type-level
+function:
+
+```python
+@classmethod
+def __class_getitem__[T](cls, args: TypeForm[T]) -> TypeForm[list[T]]: ...
+```
+
+The missing piece is the rule that turns a subscription of such a class into
+the result described by its `TypeForm` in a static context. This PEP supplies
+that rule.
+
+There is no existing machinery to reuse at this layer: `TypeForm` only
+describes the case where a value already *is* a type form, and "apply a type
+function to an argument" does not exist in current checkers. For example, mypy
+rejects `ToList[int]` (`The type "type[ToList]" is not generic and not
+indexable`), so `e: TypeForm[list[int]] = ToList[int]` cannot be written. The
+rule must be defined in checker cores, not merely described by annotations.
+
+The feature is **gradual**: a checker that does not implement this PEP needs to
+do nothing — it treats `C[X1, ..., Xn]` as an ordinary `__class_getitem__` call
+and yields the unspecialized class `C` (measured on Pyright 1.1.414:
+`Foreach[ToList, int, str]` evaluates to `Foreach` and `ListBox[int]` to
+`ListBox`, with no diagnostic). Code therefore still passes on older checkers;
+only the type-level transformation does not happen. This degradation is
+acceptable precisely because a type function class must not be generic (see
+"Terms"): the erased `C` is a stable, non-parameterized type that cannot be
+confused with class specialization. Erasing to `C` rather than to `Any` is
+deliberate: **code that does not depend on the transformation result keeps
+passing; code that does depend on it gets a type mismatch at the use site
+instead of silently receiving a wrong type**.
+
+A representative use case is a variadic map over a tuple of types:
+
+```python
+class TypeFunction(Protocol):
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> TypeForm[Any]: ...
+
+
+class ToList:
+
+    @classmethod
+    def __class_getitem__[Type](cls, args: TypeForm[Type]) -> TypeForm[list[Type]]
+
+class Foreach:
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, First, *Rest](
+        cls, args: TypeFormTuple[Func, First, *Rest]
+    ) -> TypeForm[tuple[Func[First], *Foreach[Func, *Rest]]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction](
+        cls, args: TypeForm[Func]
+    ) -> TypeForm[tuple[()]]: ...
+
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> Any:
+        args: tuple[Any, ...] = (
+            args if isinstance(args, tuple) else (args,)
+        )
+        func, *types = args
+        if not types:
+            return tuple[()]
+        forms = tuple(func[t] for t in types)
+        return tuple[forms]
+
+
+type Lists[*Ts] = Foreach[ToList, *Ts]
+# Lists[int, str]
+# -> Foreach[ToList, int, str]
+# -> tuple[ToList[int], *Foreach[ToList, str]]
+# -> tuple[ToList[int], *tuple[ToList[str], *Foreach[ToList]]]
+# -> tuple[ToList[int], *tuple[ToList[str], *tuple[()]]]
+# -> tuple[ToList[int], ToList[str], *tuple[()]]
+# -> tuple[ToList[int], ToList[str]]
+# -> tuple[list[int], list[str]]
+```
+
+This cannot be expressed with `TypeVarTuple` alone: PEP 646 can unpack a tuple
+type, but it cannot apply a type constructor to each element. It also cannot be
+expressed with an ordinary generic alias, because Python has no type-level
+lambda. A small, declarative rule is enough to cover this class of
+transformations.
+
+## Rationale
+
+### Reusing existing mechanisms
+
+This proposal adds no new syntax and changes no runtime behavior. It reuses:
+
+* `__class_getitem__` and subscription (PEP 560);
+* type parameter syntax and lazy aliases (PEP 695);
+* `TypeVarTuple` and `Unpack` (PEP 646);
+* `TypeForm` (PEP 747).
+
+The only new normative content is the evaluation rule plus a small vocabulary
+for type-level application and tuple splicing.
+
+`TypeFormTuple` is not a new mechanism but a sibling of `TypeForm` at the same
+layer: at runtime `C[X]` receives `X`, not `(X,)`, so "a single type form" and
+"an argument list of type forms" need two spellings. Putting the latter in
+`typing` (rather than in a library marker or an ordinary `Protocol`) keeps the
+two spellings in one place and recognizable by name, so checkers do not have to
+special-case a third-party module.
+
+### Ground, closed evaluation
+
+Evaluation happens only when all arguments are concrete. This makes the feature
+deterministic and cacheable, and implementable across checkers. It also bounds
+the blast radius: libraries can define finite type transformations, but cannot
+encode arbitrary symbolic type-level programs. Open applications are a
+non-goal.
+
+### Marker-based semantics have precedent
+
+PEP 681 showed that a library can declare checker semantics with a marker plus a
+prescribed signature shape. This PEP follows the same model: the return
+annotation `TypeForm[R]` is the marker that opts a class into type function
+semantics.
+
+## Specification
+
+### Terms
+
+**Type function class**: a class with one or more `__class_getitem__` overloads
+whose return annotations have the form `TypeForm[R]`. A type function class
+**must not declare class-level type parameters** (that is, it must not be
+generic): class parameters mean specialization, while the `args` pattern
+parameters mean type function application; these are incompatible mechanisms,
+and when both are present the static meaning of `C[X]` diverges across checkers
+(see the gradual degradation in "Motivation"). A checker should report an
+error when it sees a class that returns `TypeForm[...]` and also declares class
+parameters.
+
+**Type function overload**: one such overload. Its `args` parameter is a
+*pattern* over the subscription arguments:
+
+* `TypeForm[T]` matches one subscription argument; `T` binds to the entity that
+  the argument denotes.
+* `TypeFormTuple[T1, ..., Tn]` matches the **argument list**: the number of
+  slots must equal the number of arguments; with a trailing `*Ts` it matches a
+  list of "fixed slots plus any length", and `*Ts` with one element matches one
+  argument. `TypeFormTuple` is the static spelling of "an argument list made of
+  type forms"; element-wise it means
+  `tuple[TypeForm[T1], ..., TypeForm[Tn]]`.
+
+A subscription can never have zero arguments: `C[]` is a syntax error, and
+`C[()]` is "one empty tuple argument". Hence `TypeFormTuple[*Ts]` with an empty
+`*Ts` matches no subscription that can be written in source; it can only occur
+as an intermediate state of substitution, and this PEP gives it no meaning.
+
+Static counting follows the **syntactic argument list**, not the runtime shape:
+`C[X, Y]` passes the tuple `(X, Y)` and `C[X]` passes `X`, but `C[X,]` is one
+argument statically while the runtime receives `(X,)`. Library implementations
+should normalize the runtime shape according to PEP 560.
+
+`TypeFormTuple` is a special form that this PEP adds to `typing`, a sibling of
+`TypeForm`: the latter describes one type form, the former describes an
+argument list of type forms. It is deliberately not a library marker or an
+ordinary `Protocol`, because the two concepts are adjacent; splitting them
+across modules would fragment the semantics and force checkers to special-case
+a third-party module name. Older Python versions get it from
+`typing_extensions` first. With concrete arguments it is equivalent to the
+corresponding tuple of `TypeForm`s; with open arguments it stays opaque and
+serves as a pattern. Its runtime value is an ordinary tuple of type objects;
+the spelling is a static device. In `args`, there are exactly two pattern
+spellings: `TypeForm[T]` and `TypeFormTuple[...]`.
+
+### Evaluation in a type position
+
+When a type checker analyzes the type expression `C[A1, ..., An]` and the symbol
+`C` resolves to a type function class, it does not treat the expression as an
+instance of `C`; it performs these steps:
+
+1. Select the first type function overload whose `args` pattern matches the
+   argument tuple `(A1, ..., An)`. Matching binds type variables and type
+   variable tuples; concrete patterns must match structurally. V1 uses ordered,
+   first-match dispatch; subtype-based dispatch is not part of the matching
+   relation. Binding assigns a type variable to the entity denoted by the
+   argument: the argument `ToList` of `args: TypeForm[Func]` binds `Func` to the
+   type `ToList` (which is why the annotation is valid: `type[ToList]` is a
+   subtype of `TypeForm[ToList]`); each slot of `TypeFormTuple[...]` binds the
+   same way.
+2. Substitute the bindings into the overload's return type.
+3. Evaluate the payload `R` of the resulting `TypeForm[R]`:
+   * type function applications (`F[A]`) are evaluated per "Type function
+     application";
+   * unpacking items `*T` in a `tuple[...]` template are flattened per
+     "Unpacking in a tuple template";
+   * type function applications nested in `R` are evaluated recursively;
+   * `TypeForm[R]` values are unwrapped.
+4. The result of the original type expression is the evaluated `R`.
+
+Evaluation happens only when the selected overload and all arguments are
+concrete. If any argument is an open `TypeVar` or `TypeVarTuple`, the expression
+stays an unevaluated application (an opaque type), and using it where a concrete
+type is required may produce a diagnostic.
+
+### Type function application
+
+A type variable may be applied inside a result template. If `F` is a type
+function class, or the bound of `F` is a type function class (or a protocol
+declaring a `TypeForm`-returning `__class_getitem__`), then `F[A]` denotes
+applying the type function represented by `F` (or its current binding) to `A`;
+`F[A, B]` is equivalent to an application with `(A, B)` as the argument list.
+Substitution precedes evaluation, so the template `Func[First]` of `Foreach`
+becomes `ToList[int]` when `Func = ToList` and `First = int`.
+
+`TypeFunction` is not a normative name in this PEP: it is a **documentation
+convention**. Any object with a `TypeForm`-returning `__class_getitem__` can act
+as the bound of a type function, and checkers recognize that structure; the
+standard library does not provide this name and does not thereby introduce a
+kind for constructors.
+
+Applications may appear only in result templates (the payload `R` of
+`TypeForm[R]`, including alias targets), never in ordinary type positions. At
+evaluation time `F` must be bound to a concrete type function class, otherwise
+the checker reports an error. This PEP performs no kind inference and does not
+support partial application.
+
+The proof-of-concept implementation cannot reliably resolve type parameters in a
+class scope, so writing `F[A]` in a class scope is a known V1 limitation;
+function and alias type parameter scopes are unaffected.
+
+### Unpacking in a tuple template
+
+Inside a result template (the `R` of `TypeForm[R]`), `tuple[...]` supports
+unpacking items `*T`. Evaluation flattens the tuple template into a flat tuple
+type:
+
+1. Evaluate `T` first.
+2. If `T` evaluates to a tuple type `tuple[X1, ..., Xm]`, splice `X1, ..., Xm`
+   into the enclosing tuple; if some `Xi` is itself an unpacking item, expand it
+   recursively.
+3. If `T` is an unevaluated type function application, evaluate the application
+   first and then splice per rule 2. Hence
+   `tuple[ToList[int], *Foreach[ToList, str]]` is valid: the tuple result of
+   `Foreach` is computed first and then spliced.
+4. The empty tuple `tuple[()]` expands to zero elements.
+5. The result is always a flat tuple type: `tuple[A, *tuple[B, C]]` evaluates to
+   `tuple[A, B, C]`, with no unevaluated `Unpack` left behind.
+
+Unpacking follows these rules only in a `tuple[...]` that serves as a result
+template; in ordinary type positions `Unpack` keeps its PEP 646 rules.
+
+### Aliases
+
+PEP 695 type aliases are lazy. If an alias target contains a type function
+application, alias expansion substitutes the alias arguments into the target.
+If the substituted application has concrete arguments, the checker evaluates
+it; if it is still open, it stays opaque. This permits
+
+```python
+type List[*Ts] = Foreach[ToList, *Ts]
+
+type IntStr = List[int, str]   # tuple[list[int], list[str]]
+```
+
+without requiring symbolic evaluation inside the alias definition.
+
+### Overloads and dispatch
+
+Type function overloads are ordered. A checker must not reject these
+`__class_getitem__` overloads merely because they overlap in the ordinary
+value-level sense; ordered matching is part of type function semantics. If this
+proves too implicit, a later revision may introduce a dedicated decorator or
+marker.
+
+If no overload matches, the checker reports an error at the subscription site
+and lets the expression evaluate to `Any`. If evaluation exceeds the
+implementation-defined fuel range, behavior is undefined (see "Termination and
+conformance").
+
+### Definition order
+
+The evaluation rule comes from the `__class_getitem__` signature, so the
+signature must be analyzed before use. V1 requires type function classes to be
+defined in a separate, imported module; if the analyzed type function overload
+signatures are not available when a use site is analyzed (for example because
+the class and the use site live in the same module, or because of
+self-reference), the checker must report an error rather than silently falling
+back to `Any`.
+
+### Termination and conformance
+
+The fuel mechanism is implementation-defined but must satisfy these constraints:
+
+* results for a given program must be deterministic, independent of machine
+  speed, analysis order and cache state;
+* every implementation must allow at least 256 type function application steps
+  (how steps are counted is implementation-defined);
+* beyond the implementation-defined fuel range the type expression is in
+  **undefined behavior**: this PEP does not prescribe its diagnostics, result or
+  fallback type. Implementations should prefer a diagnostic over silently
+  producing a wrong type.
+
+Structural recursion on a `TypeVarTuple` spine is the recommended idiom and is
+guaranteed to decrease in this PEP's examples. General termination is
+undecidable; the limit is part of the implementation contract.
+
+A conformance test suite should cover at least:
+
+* single- and multi-argument subscriptions;
+* exact, variadic and recursive overload patterns;
+* type function application and unpacking in `tuple[...]` templates (including
+  flattening `tuple[A, *tuple[B, C]]` and expanding the empty tuple);
+* aliases with concrete and open arguments;
+* unmatched overloads and definition order;
+* a recursive case of at least 256 steps that must evaluate on every
+  implementation;
+* interaction with `Unpack` of concrete results.
+
+Conformance tests must not depend on behavior beyond the fuel range — that is
+undefined behavior. They may also only run on checkers that declare support for
+this PEP: a checker that does not implement it silently erases applications to
+the class itself (see "Motivation"), which is not a conformance criterion.
+
+### Runtime semantics
+
+This PEP does not change CPython or the runtime behavior of `__class_getitem__`.
+`TypeFormTuple` is a special form in `typing` (a sibling of `TypeForm`; older
+Python versions get it from `typing_extensions`) and changes no runtime
+behavior. Runtime implementations may return real type form objects; static
+checkers trust the declared signatures and never execute implementations.
+
+## Examples
+
+### `TypeFunction`: a non-normative documentation convention
+
+The protocol below is **not** part of this PEP; it is only how the examples and
+documentation spell "a type function as a bound". Checkers recognise the
+structure, not the name (see "Type function application").
+
+```python
+class TypeFunction(Protocol):
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> TypeForm[Any]: ...
+```
+
+### `ToList`: one argument
+
+```python
+class ToList:
+    @classmethod
+    def __class_getitem__[T](cls, args: TypeForm[T]) -> TypeForm[list[T]]:
+        return list[T]
+```
+
+`ToList[int]` evaluates to `list[int]`.
+
+### `Foreach`: variadic map
+
+```python
+class Foreach:
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, First, *Rest](
+        cls, args: TypeFormTuple[Func, First, *Rest]
+    ) -> TypeForm[tuple[Func[First], *Foreach[Func, *Rest]]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction](
+        cls, args: TypeForm[Func]
+    ) -> TypeForm[tuple[()]]: ...
+
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> Any:
+        args: tuple[Any, ...] = (
+            args if isinstance(args, tuple) else (args,)
+        )
+        func, *types = args
+        if not types:
+            return tuple[()]
+        forms = tuple(func[t] for t in types)
+        return tuple[forms]
+```
+
+The runtime bodies above are illustrative. `list[T]` is valid as written and
+needs no `# type: ignore`; only dynamic construction such as `tuple[forms]` may
+require a cast or a `# type: ignore` from a checker. The static semantics does
+not depend on the body.
+
+Evaluations:
+
+```python
+Foreach[ToList, int, str]        # tuple[list[int], list[str]]
+Foreach[ToList, int, str, bytes] # tuple[list[int], list[str], list[bytes]]
+```
+
+### Unpacking a concrete result
+
+No special rule is needed: once an application evaluates to a tuple type,
+ordinary `Unpack` applies.
+
+```python
+type Concrete = tuple[*Foreach[ToList, int, str]]
+# tuple[list[int], list[str]]
+```
+
+## Backward Compatibility
+
+The rule is opt-in via the `TypeForm` return annotation. Classes that do not
+declare such an overload are unaffected; in particular, ordinary `Generic`
+classes still return `_GenericAlias`-like objects and keep their current
+specialization behavior. Classes that already annotate `__class_getitem__` as
+returning `TypeForm[...]` but rely on the current (uninterpreted) behavior may
+observe a change; such uses are expected to be rare and can be migrated.
+
+## How to Teach This
+
+Three steps are recommended:
+
+1. **One argument**: `ToList[int]` is `list[int]`. Only one rule is needed: the
+   return annotation of `__class_getitem__` is the evaluation rule.
+2. **Argument lists and patterns**: `TypeForm[T]` describes one argument,
+   `TypeFormTuple[...]` describes the argument list; at runtime `C[X]` receives
+   `X`, not `(X,)`, which is exactly why two spellings are needed.
+3. **Templates**: `F[A]` means application and `tuple[..., *T, ...]` means
+   splicing; use `Foreach` to demonstrate recursion and the `tuple[()]` base
+   case.
+
+Advice for library authors:
+
+* Do **not** declare class-level type parameters on a type function class (see
+  "Terms"); checkers report an error for that.
+* Define type functions in a separate module so their signatures are analyzed
+  before use sites (see "Definition order").
+* A checker without support for this PEP erases `C[...]` to `C` (see
+  "Motivation"), so `C` should at least be harmless as an ordinary type; if
+  necessary, give it a protocol that represents "unevaluated", and document that
+  the form only carries transformation semantics on checkers that support this
+  PEP.
+* Ship an equivalent `TypeAlias` expansion alongside the public API so users on
+  unsupporting environments can write the result by hand.
+
+## Reference Implementation
+
+This draft is accompanied by a proof-of-concept mypy plugin. It:
+
+* recognises type function classes structurally by their `TypeForm`-returning
+  `__class_getitem__` overloads;
+* matches the `TypeForm[T]` and `TypeFormTuple[...]` patterns;
+* performs substitution, type function application, tuple-template unpacking and
+  alias-use normalization;
+* supports concrete applications and keeps open applications opaque.
+
+The plugin is evidence that the rule is implementable; a PEP needs a core
+implementation in at least one major checker (and ideally a second). PEP 747's
+mypy and Pyright implementations provide the necessary `TypeForm` foundation.
+
+## Rejected Ideas
+
+### Full higher-kinded types and kind inference
+
+This PEP allows applying a type variable in a result template (`Func[First]`),
+which is the syntactic shape of higher-kinded types (HKT). But it introduces no
+kind system: no kind inference, no partial application, and no constructor
+variable in ordinary type positions; `F[A]` may appear only in result templates,
+and the bound of `F` must be a type function class (or a protocol with a
+`TypeForm`-returning `__class_getitem__`). Full HKT remains out of scope.
+
+### Executing `__class_getitem__` at type-check time
+
+Checkers must not run user code. Semantics is declarative: match the declared
+patterns and substitute. Runtime implementations may compute arbitrary type
+forms, but static evaluation only reads signatures.
+
+### `TypeForm[tuple[...]]` as the pattern encoding of an argument list
+
+It does not describe the runtime argument shape: `C[X]` passes `X`, not `(X,)`.
+More fundamentally, `TypeForm[X]` describes the denotation of a type expression,
+not its structure; putting a tuple inside `TypeForm` mixes "multiple arguments"
+with "one tuple argument", and the matching rule cannot tell them apart. In
+`args`, this PEP therefore recognises only two pattern spellings,
+`TypeForm[T]` and `TypeFormTuple[...]`; structural destructuring of a single
+tuple argument is out of scope for V1 and left to future work.
+
+### Symbolic evaluation of open `TypeVarTuple`
+
+Applications whose arguments are still open are not normalized. Doing so would
+require a neutral application former or a full normalization engine; this is
+deferred to future work.
+
+### Unpacking non-tuple applications without normalization
+
+The natural rule is to normalize the operand of `Unpack` before checking it.
+Special-casing a particular type function name is neither necessary nor
+desirable.
+
+### Silent erasure to `Any` when evaluation fails
+
+Another option would be to silently erase the expression to `Any` whenever a
+checker cannot evaluate it (no implementation of this PEP, no matching
+overload, out of fuel). That lets code depending on the transformation pass
+without notice, and `Any` spreads downstream — far worse than reporting an
+error or erasing to the class itself. This PEP therefore specifies: a checker
+that supports this PEP **reports an error** in error cases (no matching
+overload, out of fuel, invalid shape) and then uses error-recovery `Any` as the
+subsequent type (the diagnostic has been emitted, so this is not a silent
+error); open arguments are not an error and stay opaque; a checker without
+support erases to the class `C`, so code that depends on the result gets a type
+mismatch at the use site (see "Motivation").
+
+### Standardizing `TypeFunction` in `typing`
+
+`TypeFunction` is only a documentation convention for "a type function as a
+bound": any object with a `TypeForm`-returning `__class_getitem__` can serve as
+that bound, and structural recognition suffices. Standardizing it would suggest
+a kind system for constructors and would force unrelated modules to import it.
+This PEP therefore adds only `TypeFormTuple` to `typing` (a sibling of
+`TypeForm`) and leaves `TypeFunction` to libraries and documentation.
+
+## Acknowledgments
+
+This draft builds on PEP 560, PEP 646, PEP 681, PEP 695 and PEP 747, and on the
+discussions in `python/typing#548` (Higher-Kinded TypeVars). The
+proof-of-concept implementation and the `Foreach` example were developed and
+tested with mypy 2.4.1 and Pyright 1.1.414 on Python 3.15.

@@ -1,0 +1,36 @@
+[project]
+name = "declarativetypefunctions"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "yinbailiang", email = "yinbailiang@foxmail.com" }
+]
+requires-python = ">=3.15"
+dependencies = [
+    "mypy>=2.4.1",
+    "pyright>=1.1.414",
+    "ruff>=0.17.7",
+]
+
+[tool.mypy]
+plugins = ["declarativetypefunctions.plugin"]
+python_version = "3.15"
+mypy_path = "tests"
+# 默认检查整个项目；负向夹具只在显式传入时检查（exclude 不作用于显式参数）。
+files = ["src", "tests"]
+exclude = ["^tests/(errors|errors_generic|fuel|dsl_generic)\\.py$"]
+
+[tool.pyright]
+# tests/ are fixtures for the plugin; pyright cannot evaluate type functions,
+# but it also has nothing to complain about (subscription goes through
+# `__class_getitem__`), so the whole tree is checked in strict mode.
+include = ["src", "tests"]
+exclude = ["**/__pycache__", ".venv"]
+typeCheckingMode = "strict"
+pythonVersion = "3.15"
+reportMissingTypeStubs = "none"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
