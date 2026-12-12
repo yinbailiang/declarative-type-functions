@@ -324,13 +324,18 @@ conformance").
 
 ### Definition order
 
-The evaluation rule comes from the `__class_getitem__` signature, so the
-signature must be analyzed before use. V1 requires type function classes to be
-defined in a separate, imported module; if the analyzed type function overload
-signatures are not available when a use site is analyzed (for example because
-the class and the use site live in the same module, or because of
-self-reference), the checker must report an error rather than silently falling
-back to `Any`.
+Type function definitions are ordinary definitions and carry no ordering or
+import requirement: a type function may be used before its definition, in the
+same module as its use, and its overloads may refer to the class itself.
+Evaluation does need the `__class_getitem__` signatures, so a checker that
+reaches a use before those signatures are analyzed must defer the enclosing
+definition and retry, as it already does for other order-dependent annotations.
+It must not fall back to `Any`.
+
+Putting type functions in a separate, imported module is **recommended but not
+required**: their signatures are then always complete when a use site is
+analyzed, so no deferral is needed. The prototype in "Reference Implementation"
+supports only that arrangement.
 
 ### Termination and conformance
 
@@ -356,7 +361,8 @@ A conformance test suite should cover at least:
 * type function application and unpacking in `tuple[...]` templates (including
   flattening `tuple[A, *tuple[B, C]]` and expanding the empty tuple);
 * aliases with concrete and open arguments;
-* unmatched overloads and definition order;
+* unmatched overloads, and definition order (use before definition and
+  same-module definitions must both work);
 * a recursive case of at least 256 steps that must evaluate on every
   implementation;
 * interaction with `Unpack` of concrete results.
@@ -465,6 +471,12 @@ class Fold:
         cls, args: TypeFormTuple[Func, Last]
     ) -> TypeForm[Last]: ...
 
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction](
+        cls, args: TypeForm[Func]
+    ) -> TypeForm[Never]: ...
+
     @classmethod
     def __class_getitem__(cls, args: Any) -> Any:
         raise NotImplementedError
@@ -480,6 +492,7 @@ Fold[ToUnion, int, str]        # int | str
 Fold[ToUnion, int, str, bytes] # int | str | bytes
 Unions[int, str]               # int | str
 Unions[int]                    # int
+Fold[ToUnion]                  # Never
 ```
 
 The fold is left-associative: each step applies `Func` to the accumulator and
@@ -487,6 +500,12 @@ the next element, so `Fold[ToUnion, int, str, bytes]` becomes
 `ToUnion[ToUnion[int, str], bytes]`. Note that `T1 | T2` parses as a union node
 rather than a named type, so substitution must recurse into union items; the
 reference implementation evaluates `UnionType` in both templates and payloads.
+
+With no operands there is nothing to combine, so the result is the empty
+union: `Fold[ToUnion]` is `Never`, and `Unions[*Ts]` with an empty `Ts` is
+uninhabited rather than an error. Type functions that require at least one
+operand can enforce that in their own signature, as `def choose[T, *Ts](...)`
+does in the example below.
 
 ### Unpacking a concrete result
 
@@ -497,6 +516,92 @@ ordinary `Unpack` applies.
 type Concrete = tuple[*Foreach[ToList, int, str]]
 # tuple[list[int], list[str]]
 ```
+
+### Peano numerals
+
+Data and functions stay separate: `Zero`/`Succ[N]` are ordinary generic classes,
+and addition recurses on its first operand. Beyond the rules above, the only
+thing this exercises is structural matching of a pattern such as `Succ[N]`.
+
+```python
+class Zero: ...
+class Succ[N]: ...
+
+class Add:
+    @overload
+    @classmethod
+    def __class_getitem__[M](cls, args: TypeFormTuple[Zero, M]) -> TypeForm[M]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[N, M](
+        cls, args: TypeFormTuple[Succ[N], M]
+    ) -> TypeForm[Succ[Add[N, M]]]: ...
+```
+
+Evaluations, where a number is the length of its `Succ` chain:
+
+```python
+Add[Zero, Zero]                                 # Zero
+Add[Zero, Succ[Succ[Zero]]]                     # Succ[Succ[Zero]]
+Add[Succ[Succ[Zero]], Zero]                     # Succ[Succ[Zero]]
+Add[Succ[Succ[Zero]], Succ[Succ[Succ[Zero]]]]   # five
+```
+
+`Mul` needs nothing new: its result template calls `Add` (`Add[M, Mul[N, M]]`),
+which also shows nesting inside another application. Addition spends one step
+per `Succ` of its first operand, so products in the low hundreds approach the
+256-step floor — a useful reminder that the fuel bound is a real constraint
+rather than a formality.
+
+`Zero` may also be a PEP 661 sentinel (`Zero = sentinel("Zero")`): a sentinel is
+a singleton value that is also usable as a type, so it needs no class of its
+own. Nothing in this PEP depends on that choice; it only shows that the two
+features compose.
+
+### Predicates and conditionals
+
+A predicate is a type function whose result is a boolean literal, and a
+conditional selects a branch from it:
+
+```python
+class IsZero:
+    @overload
+    @classmethod
+    def __class_getitem__(cls, args: TypeForm[Zero]) -> TypeForm[Literal[True]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[N](
+        cls, args: TypeForm[Succ[N]]
+    ) -> TypeForm[Literal[False]]: ...
+
+class If:
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[Literal[True], A, B]
+    ) -> TypeForm[A]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[Literal[False], A, B]
+    ) -> TypeForm[B]: ...
+```
+
+```python
+If[IsZero[Zero], int, str]         # int
+If[IsZero[Succ[Zero]], int, str]   # str
+```
+
+Two consequences of the rules above are worth spelling out. First, an argument
+may itself be an application (`IsZero[Zero]` inside `If`), so arguments are
+evaluated before the outer overload is matched. Second, what makes `If` useful
+is a predicate, and a predicate needs equality. Equality is not available for
+arbitrary types, but it is expressible for any encoding that can be taken apart
+structurally: `Eq[Succ[N], Succ[M]]` reduces to `Eq[N, M]` and ends at the base
+case. Types that share no structure can only be compared by enumeration.
 
 ## Backward Compatibility
 
@@ -519,13 +624,16 @@ Three steps are recommended:
 3. **Templates**: `F[A]` means application and `tuple[..., *T, ...]` means
    splicing; use `Foreach` to demonstrate recursion and the `tuple[()]` base
    case.
+4. **Composition**: a result may be consumed as an argument (`If[IsZero[N], A,
+   B]`), which shows that evaluation happens inside-out and that an application
+   is just a type.
 
 Advice for library authors:
 
 * Do **not** declare class-level type parameters on a type function class (see
   "Terms"); checkers report an error for that.
-* Define type functions in a separate module so their signatures are analyzed
-  before use sites (see "Definition order").
+* Defining type functions in a separate module is recommended, not required: it
+  keeps their signatures complete before use sites (see "Definition order").
 * A checker without support for this PEP erases `C[...]` to `C` (see
   "Motivation"), so `C` should at least be harmless as an ordinary type; if
   necessary, give it a protocol that represents "unevaluated", and document that
@@ -543,7 +651,17 @@ This draft is accompanied by a proof-of-concept mypy plugin. It:
 * matches the `TypeForm[T]` and `TypeFormTuple[...]` patterns;
 * performs substitution, type function application, tuple-template unpacking and
   alias-use normalization;
-* supports concrete applications and keeps open applications opaque.
+* supports concrete applications and keeps open applications opaque;
+* evaluates an application at the call site when a generic function's return
+  type only becomes concrete after inference. A plugin cannot observe the
+  checker's own substitution, so the prototype evaluates the substituted node
+  from the call hook instead; a core implementation would evaluate during
+  substitution, which also covers the same situation in annotations and class
+  bodies.
+
+Being a plugin, it cannot defer annotations, so it supports only the
+recommended arrangement in "Definition order" and reports an error when a
+signature is not analyzed yet. A core implementation would defer instead.
 
 The plugin is evidence that the rule is implementable; a PEP needs a core
 implementation in at least one major checker (and ideally a second). PEP 747's

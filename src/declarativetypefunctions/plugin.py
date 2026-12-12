@@ -29,12 +29,16 @@ never meant to be written by hand.
 from __future__ import annotations
 
 import ast
+import atexit
+import os
+import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, cast
 
 from mypy.fastparse import parse_type_comment
 from mypy.nodes import (
+    Context,
     Decorator,
     FuncDef,
     OverloadedFuncDef,
@@ -42,11 +46,14 @@ from mypy.nodes import (
     TypeAlias,
     TypeInfo,
     TypeVarExpr,
+    Var,
 )
 from mypy.options import Options
 from mypy.plugin import (
     AnalyzeTypeContext,
     ClassDefContext,
+    FunctionContext,
+    MethodContext,
     Plugin,
     ReportConfigContext,
 )
@@ -55,6 +62,8 @@ from mypy.types import (
     AnyType,
     CallableType,
     Instance,
+    LiteralType,
+    RawExpressionType,
     TupleType,
     Type,
     TypeAliasType,
@@ -64,6 +73,7 @@ from mypy.types import (
     TypeVarTupleType,
     TypeVarType,
     UnboundType,
+    UninhabitedType,
     UnionType,
     UnpackType,
     get_proper_type,
@@ -75,7 +85,7 @@ APPLICATION_FULLNAME = f"{PACKAGE}._TypeFunctionApplication"
 
 MAX_APPLICATION_STEPS = 256
 
-DEBUG = False
+DEBUG = bool(os.environ.get("DECLARATIVE_TYPE_FUNCTIONS_DEBUG"))
 
 _MISSING: Any = object()
 
@@ -100,9 +110,37 @@ def _find_class(
 
 def _log(*args: object) -> None:
     if DEBUG:
-        import sys
-
         print(*args, file=sys.stderr)
+
+
+# Reasons an evaluation gave up, counted so that a new gap shows up in the
+# summary instead of only as an opaque node in a revealed type.
+_DEGRADED: dict[str, int] = {}
+
+
+def _degrade(reason: str) -> None:
+    """Record why an evaluation gave up.
+
+    ``mypy`` finishes with ``os._exit``, which skips ``atexit`` handlers, so each
+    occurrence is also reported as it happens; the summary only shows up when
+    mypy is driven in-process.
+    """
+    if not DEBUG:
+        return
+    count = _DEGRADED.get(reason, 0) + 1
+    _DEGRADED[reason] = count
+    print(f"degraded #{count}: {reason}", file=sys.stderr)
+
+
+def _report_degraded() -> None:
+    if not _DEGRADED:
+        return
+    total = sum(_DEGRADED.values())
+    print(
+        f"declarative-type-functions: {total} degraded evaluation(s)", file=sys.stderr
+    )
+    for reason, count in sorted(_DEGRADED.items(), key=lambda kv: (-kv[1], kv[0])):
+        print(f"  {count:4d} x {reason}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------------------
@@ -213,6 +251,16 @@ def _pattern_slots(fn: FuncDef) -> list[Type] | None:
         return [p.item]
     if isinstance(p, Instance) and p.type.fullname == TYPEFORM_TUPLE_FULLNAME:
         return list(p.args)
+    if isinstance(p, TupleType):
+        # An all-concrete pattern is made transparent to ``tuple[TypeForm[...]]``
+        # by the ``TypeFormTuple`` hook; unwrap it back into slots.
+        slots: list[Type] = []
+        for item in p.items:
+            q = get_proper_type(item)
+            if not (isinstance(q, TypeType) and q.is_type_form):
+                return None
+            slots.append(q.item)
+        return slots
     return None
 
 
@@ -283,18 +331,30 @@ def _bind_alias_vars(alias: TypeAlias | None, args: list[Type]) -> _Binding:
 
 def _bind_slot(pattern: Type, actual: Type, binding: _Binding) -> bool:
     p = get_proper_type(pattern)
+    a = get_proper_type(actual)
     if isinstance(p, TypeVarType):
-        if _is_typefunction_bound(p.upper_bound):
-            a = get_proper_type(actual)
-            if not (isinstance(a, Instance) and _is_typefunction(a.type)):
-                return False
+        if _is_typefunction_bound(p.upper_bound) and not (
+            isinstance(a, Instance) and _is_typefunction(a.type)
+        ):
+            return False
         previous = binding.types.get(p.fullname)
         if previous is None:
             binding.types[p.fullname] = actual
             binding.types_by_name[p.name] = actual
             return True
-        return previous == actual
-    return pattern == actual
+        return get_proper_type(previous) == a
+    if isinstance(p, Instance) and isinstance(a, Instance):
+        # Structural pattern: ``Succ[N]`` binds ``N`` inside an argument.
+        if p.type is not a.type or len(p.args) != len(a.args):
+            return False
+        return all(_bind_slot(ps, ar, binding) for ps, ar in zip(p.args, a.args))
+    if isinstance(p, TupleType) and isinstance(a, TupleType):
+        if len(p.items) != len(a.items):
+            return False
+        return all(_bind_slot(ps, ar, binding) for ps, ar in zip(p.items, a.items))
+    # Compare expanded forms: a pattern written with a plain class must still
+    # match an argument spelled through an alias.
+    return p == a
 
 
 def _match(slots: list[Type], args: list[Type], binding: _Binding) -> bool:
@@ -333,11 +393,18 @@ def _is_open(t: Type) -> bool:
     if isinstance(p, (TypeVarType, TypeVarTupleType)):
         return True
     if isinstance(p, UnpackType):
-        return _is_open(p.type)
-    return isinstance(p, AnyType) and p.type_of_any in (
-        TypeOfAny.special_form,
-        TypeOfAny.from_error,
-    )
+        # Only a finite tuple can be flattened; ``*tuple[Any, ...]`` and
+        # ``*Ts`` have unknown length and stay open.
+        return not isinstance(get_proper_type(p.type), TupleType)
+    if isinstance(p, AnyType):
+        return p.type_of_any in (TypeOfAny.special_form, TypeOfAny.from_error)
+    if isinstance(p, Instance):
+        return any(_is_open(a) for a in p.args)
+    if isinstance(p, TupleType):
+        return any(_is_open(i) for i in p.items)
+    if isinstance(p, UnionType):
+        return any(_is_open(i) for i in p.items)
+    return False
 
 
 def _flatten_args(args: list[Type]) -> list[Type]:
@@ -353,7 +420,7 @@ def _flatten_args(args: list[Type]) -> list[Type]:
     return out
 
 
-def _analyze_arg(ctx: AnalyzeTypeContext, arg: Type) -> Type:
+def _analyze_arg(ctx: _EvalContext, arg: Type) -> Type:
     if isinstance(arg, UnpackType):
         # ``allow_unpack`` is a mypy-internal flag without a public type.
         analyser: Any = ctx.api
@@ -437,14 +504,37 @@ def _typefunction_typevar_names(t: Type) -> set[str]:
 # ---------------------------------------------------------------------------
 
 
+class _EvalContext(Protocol):
+    """The slice of ``AnalyzeTypeContext`` that evaluation actually uses.
+
+    Annotation analysis supplies a real ``AnalyzeTypeContext``; call-site
+    refinement supplies a matching stand-in whose ``api`` is the checker's.
+    """
+
+    @property
+    def type(self) -> Any:  # only ``line``/``column`` of this are read
+        ...
+
+    @property
+    def context(self) -> Context:
+        ...
+
+    @property
+    def api(self) -> Any:
+        ...
+
+
 class _Evaluator:
-    def __init__(self, ctx: AnalyzeTypeContext, plugin: TypeFunctionPlugin) -> None:
+    def __init__(self, ctx: _EvalContext, plugin: TypeFunctionPlugin) -> None:
         self.ctx = ctx
         self.plugin = plugin
         self.fallback = ctx.api.named_type(
             "builtins.tuple", [AnyType(TypeOfAny.special_form)]
         )
         self.steps = 0
+        self.degraded = False
+        # Module whose namespace unbound template names resolve in.
+        self.module: str | None = None
         self.memo: dict[tuple[str, tuple[str, ...]], Type] = {}
 
     def fail(self, message: str) -> None:
@@ -466,6 +556,11 @@ class _Evaluator:
         )
 
     def eval_typefunction(self, info: TypeInfo, args: list[Type]) -> Type:
+        # An argument may itself be an application (``If[IsZero[N], A, B]``), and
+        # matching runs on types, so applications are evaluated first. A bare
+        # type function class is *not* an application: ``Foreach[ToList, ...]``
+        # passes ``ToList`` itself.
+        args = [self.eval_argument(a) for a in args]
         args = _flatten_args(args)
         if any(_is_open(a) for a in args):
             return self.application(_class_type(info), args)
@@ -483,7 +578,8 @@ class _Evaluator:
         if not _signatures_ready(info):
             self.fail(
                 f"cannot evaluate {info.name}[...]: __class_getitem__ signatures are "
-                "not analyzed yet; define type functions in a separate imported module"
+                "not analyzed yet (prototype limitation: define type functions in an "
+                "imported module)"
             )
             return AnyType(TypeOfAny.from_error)
         for fn in _typeform_overloads(info):
@@ -495,7 +591,12 @@ class _Evaluator:
                 continue
             template = self.plugin.template_for(info, fn)
             if template is not None:
-                result = _TemplateEvaluator(self, binding).eval_template(template)
+                enclosing = self.module
+                self.module = info.module_name
+                try:
+                    result = _TemplateEvaluator(self, binding).eval_template(template)
+                finally:
+                    self.module = enclosing
             else:
                 ret = _ret_type_of(fn)
                 if ret is None:
@@ -535,6 +636,13 @@ class _Evaluator:
         if isinstance(p, UnpackType):
             return self.eval_payload(p.type)
         return p
+
+    def eval_argument(self, t: Type) -> Type:
+        """Evaluate an argument that is itself an application."""
+        p = get_proper_type(t)
+        if isinstance(p, Instance) and p.type.fullname == APPLICATION_FULLNAME:
+            return self.eval_application(p)
+        return t
 
     def eval_application(self, inst: Instance) -> Type:
         if len(inst.args) != 2:
@@ -618,6 +726,13 @@ class _TemplateEvaluator:
                 if not t.args:
                     return bound
                 return self.base.apply(bound, self.eval_args(t.args))
+            if name in ("Never", "NoReturn"):
+                # Special forms rather than names, so there is nothing to look up.
+                return UninhabitedType()
+            if name == "Literal" and t.args:
+                literal = self.literal_type(t)
+                if literal is not None:
+                    return literal
             info = self.resolve_info(t.name)
             if info is not None and _is_typefunction(info) and t.args:
                 return self.base.eval_typefunction(info, self.eval_args(t.args))
@@ -657,27 +772,217 @@ class _TemplateEvaluator:
 
     def analyze(self, t: UnboundType) -> Type:
         """Analyze a template leaf with the ordinary type analyzer."""
+        info = self.resolve_info(t.name)
+        if info is not None and len(info.defn.type_vars) == len(t.args):
+            return Instance(info, self.eval_args(t.args))
+        sentinel_type = self.resolve_sentinel(t)
+        if sentinel_type is not None:
+            return sentinel_type
+        analyze = getattr(self.base.ctx.api, "analyze_type", None)
+        if analyze is None:
+            # The checker exposes no type analyzer; let the caller discard the
+            # result rather than guess what the leaf meant.
+            self.base.degraded = True
+            _degrade(f"no analyzer for '{t.name}'")
+            return t
         if t.args:
             bare = UnboundType(t.name, [], line=t.line, column=t.column)
-            resolved = get_proper_type(self.base.ctx.api.analyze_type(bare))
+            resolved = cast(Type, get_proper_type(analyze(bare)))
             if isinstance(resolved, Instance) and len(resolved.args) == len(t.args):
                 return Instance(resolved.type, self.eval_args(t.args))
-        return self.base.ctx.api.analyze_type(t)
+        return analyze(t)
+
+    def literal_type(self, t: UnboundType) -> Type | None:
+        """Evaluate ``Literal[True]``-shaped templates to literal types."""
+        items: list[Type] = []
+        for arg in t.args:
+            if not isinstance(arg, RawExpressionType):
+                return None
+            value = arg.literal_value
+            if value is None:
+                return None
+            info = self.resolve_info(arg.base_type_name.rsplit(".", 1)[-1])
+            if info is None:
+                return None
+            items.append(
+                LiteralType(
+                    value=value,
+                    fallback=Instance(info, []),
+                    line=t.line,
+                    column=t.column,
+                )
+            )
+        return items[0] if len(items) == 1 else UnionType.make_union(items)
+
+    def resolve_sentinel(self, t: UnboundType) -> Type | None:
+        """Resolve a PEP 661 sentinel name to its singleton literal type."""
+        if t.args:
+            return None
+        for fullname in self._candidates(t.name):
+            node = _lookup(self.base.plugin, fullname)
+            if isinstance(node, Var) and node.is_sentinel:
+                bound = get_proper_type(node.type)
+                if isinstance(bound, LiteralType):
+                    return LiteralType(
+                        value=bound.value,
+                        fallback=bound.fallback,
+                        line=t.line,
+                        column=t.column,
+                    )
+        return None
+
+    def _candidates(self, name: str) -> list[str]:
+        candidates = [name]
+        if self.base.module:
+            candidates.append(f"{self.base.module}.{name}")
+        for module in ("builtins", "typing", "types"):
+            candidates.append(f"{module}.{name}")
+        return candidates
 
     def resolve_info(self, name: str) -> TypeInfo | None:
+        """Resolve a template name to a class, independent of the caller's scope.
+
+        ``lookup_qualified`` resolves in the module being checked, which is the
+        caller at a call site, so it is only a last resort: a template such as
+        ``Fold[...]`` must keep naming the module that defined it.
+        """
+        for fullname in self._candidates(name):
+            node = _lookup(self.base.plugin, fullname)
+            if isinstance(node, TypeInfo):
+                return node
         lookup = getattr(self.base.ctx.api, "lookup_qualified", None)
         if lookup is None:
             return None
         try:
-            sym = lookup(name, self.base.ctx.type)
+            sym = lookup(name, self.base.ctx.type, suppress_errors=True)
         except Exception:  # noqa: BLE001 - mypy internals raise arbitrary errors
             return None
         node = getattr(sym, "node", None)
         return node if isinstance(node, TypeInfo) else None
 
 
+def _mentions_application(t: Type, seen: set[int] | None = None) -> bool:
+    """Whether ``t`` still contains an unevaluated application node."""
+    p = get_proper_type(t)
+    if isinstance(p, Instance):
+        if p.type.fullname == APPLICATION_FULLNAME:
+            return True
+        return any(_mentions_application(a, seen) for a in p.args)
+    if isinstance(p, TupleType):
+        return any(_mentions_application(i, seen) for i in p.items)
+    if isinstance(p, UnionType):
+        return any(_mentions_application(i, seen) for i in p.items)
+    if isinstance(p, UnpackType):
+        return _mentions_application(p.type, seen)
+    if isinstance(p, TypeType):
+        return _mentions_application(p.item, seen)
+    alias = p if isinstance(p, TypeAliasType) else None
+    if alias is not None and alias.alias is not None:
+        seen = set() if seen is None else seen
+        if id(alias.alias) in seen:
+            return False
+        seen.add(id(alias.alias))
+        return _mentions_application(alias.alias.target, seen)
+    return False
+
+
+class _CallSiteApi:
+    """Analyzer-shaped facade over the checker's plugin interface.
+
+    Refinement happens after the checker already reported everything it wanted
+    to report, so diagnostics are dropped instead of duplicated.
+    """
+
+    def __init__(self, raw: Any, plugin: TypeFunctionPlugin) -> None:
+        self.raw = raw
+        self.plugin = plugin
+
+    def named_type(self, fullname: str, args: list[Type] | None = None) -> Instance:
+        info = _lookup(self.plugin, fullname)
+        if isinstance(info, TypeInfo):
+            return Instance(info, list(args or []))
+        return self.raw.named_type(fullname, args or [])
+
+    def fail(self, msg: str, ctx: Context, *, code: Any = None) -> None:
+        _log("call-site evaluation:", msg)
+
+    def lookup_qualified(
+        self, name: str, ctx: Context, *, suppress_errors: bool = False
+    ) -> Any:
+        return self.raw.lookup_qualified(name, ctx, suppress_errors=suppress_errors)
+
+
+class _CallSiteContext:
+    """Stand-in for ``AnalyzeTypeContext`` at a call site."""
+
+    type: Type
+    context: Context
+    api: _CallSiteApi
+
+    def __init__(self, declared: Type, context: Context, api: _CallSiteApi) -> None:
+        self.type = declared
+        self.context = context
+        self.api = api
+
+
+def _erase_literal_values(t: Type) -> Type:
+    """Drop ``Literal[1]?`` style last-known values from a refined type.
+
+    Inference keeps last-known values on expression types; a refined call-site
+    type is a declared type, where mypy widens them to plain instances.
+    """
+    p = get_proper_type(t)
+    if isinstance(p, Instance):
+        if p.last_known_value is None and not p.args:
+            return p
+        # ``copy_modified`` is typed with mypy's unexported ``Bogus`` sentinel.
+        return p.copy_modified(  # pyright: ignore[reportUnknownMemberType]
+            args=[_erase_literal_values(a) for a in p.args], last_known_value=None
+        )
+    if isinstance(p, TupleType):
+        return p.copy_modified(items=[_erase_literal_values(i) for i in p.items])
+    if isinstance(p, UnionType):
+        return UnionType.make_union([_erase_literal_values(i) for i in p.items])
+    if isinstance(p, UnpackType):
+        return UnpackType(_erase_literal_values(p.type))
+    return p
+
+
+def _refine_call(plugin: TypeFunctionPlugin, ctx: FunctionContext | MethodContext) -> Type:
+    """Evaluate an application that inference has just made concrete.
+
+    A generic function returning ``Alias[*Ts]`` keeps the application opaque
+    after substitution, because substitution itself is not observable by a
+    plugin. The call-site hook runs afterwards, sees the substituted node in
+    ``default_return_type``, and can evaluate it.
+    """
+    declared = ctx.default_return_type
+    if not _mentions_application(declared):
+        return declared
+    evaluator = _Evaluator(
+        _CallSiteContext(declared, ctx.context, _CallSiteApi(ctx.api, plugin)), plugin
+    )
+    try:
+        refined = evaluator.eval_payload(declared)
+    except Exception:  # noqa: BLE001 - a refinement must never break a run
+        _log("call-site evaluation raised for", declared)
+        return declared
+    if evaluator.degraded or _mentions_application(refined):
+        _degrade("call-site evaluation gave up")
+        _log(f"call-site not refined: {declared} -> {refined} degraded={evaluator.degraded}")
+        return declared
+    if isinstance(get_proper_type(refined), AnyType):
+        return declared
+    refined = _erase_literal_values(refined)
+    _log(f"call-site evaluation: {declared} -> {refined}")
+    return refined
+
+
 def _lookup(plugin: Plugin, fullname: str) -> object | None:
-    sym = plugin.lookup_fully_qualified(fullname)
+    try:
+        sym = plugin.lookup_fully_qualified(fullname)
+    except (KeyError, AssertionError):
+        return None
     return sym.node if sym is not None else None
 
 
@@ -784,6 +1089,8 @@ class TypeFunctionPlugin(Plugin):
 
     def __init__(self, options: Options) -> None:
         super().__init__(options)
+        if DEBUG:
+            atexit.register(_report_degraded)
         self._applied_names: set[str] | None = None
         self._applied_names_size = -1
         self._template_cache: dict[tuple[str, str, int, int], Type | None] = {}
@@ -851,7 +1158,7 @@ class TypeFunctionPlugin(Plugin):
 
     def report_config_data(self, ctx: ReportConfigContext) -> object:
         # Cache key: bump when evaluation semantics change.
-        return {"declarative-type-functions": 2}
+        return {"declarative-type-functions": 3}
 
     def _applied_type_var_names(self) -> set[str]:
         modules = self._modules or {}
@@ -919,6 +1226,19 @@ class TypeFunctionPlugin(Plugin):
             return lambda ctx: _hook_typefunction_class(ctx, self, node)
 
         return None
+
+    def get_function_hook(
+        self, fullname: str
+    ) -> Callable[[FunctionContext], Type] | None:
+        # Runs after inference, which is the only moment a plugin can observe an
+        # application that substitution has just made concrete.
+        return self._refine_call_hook
+
+    def get_method_hook(self, fullname: str) -> Callable[[MethodContext], Type] | None:
+        return self._refine_call_hook
+
+    def _refine_call_hook(self, ctx: FunctionContext | MethodContext) -> Type:
+        return _refine_call(self, ctx)
 
 
 def plugin(version: str) -> type[Plugin]:

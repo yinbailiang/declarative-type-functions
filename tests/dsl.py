@@ -3,7 +3,7 @@
 # pyright: reportInvalidTypeForm=false, reportUnknownParameterType=false
 # ^ 类型函数语义由 mypy 插件提供，pyright 不认识 Func[A] 与 *App[...]。
 
-from typing import Any, TypeForm, overload
+from typing import Any, Never, TypeForm, overload
 
 from declarativetypefunctions import TypeFormTuple, TypeFunction
 
@@ -51,6 +51,10 @@ class Fold:
     def __class_getitem__[Func: TypeFunction, Last](
         cls, args: TypeFormTuple[Func, Last]
     ) -> TypeForm[Last]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction](cls, args: TypeForm[Func]) -> TypeForm[Never]: ...
 
     @classmethod
     def __class_getitem__(cls, args: Any) -> Any:

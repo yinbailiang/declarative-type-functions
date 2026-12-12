@@ -30,8 +30,11 @@ uv run ruff check
 ## Layout
 
 - `src/declarativetypefunctions/` — the plugin and its runtime helpers
-- `tests/` — fixtures and cases (`cases.py` is the positive suite; `errors*.py`
-  and `fuel.py` are expected to fail)
+- `tests/` — fixtures and cases (`cases.py`, `peano_cases.py`, `cond_cases.py`
+  and `shapes_cases.py` are the positive suites; `errors*.py` and `fuel.py` are
+  expected to fail). `peano.py` / `cond.py` / `shapes.py` hold the type
+  functions they exercise: numerals, predicates, and one function per result
+  shape.
 - `pep-type-functions-draft.md` / `.zh.md` — the PEP draft
 
 ## Limitations
@@ -39,6 +42,16 @@ uv run ruff check
 - Templates come from the syntactic return annotation; mypy still checks that
   annotation itself, so recursive templates such as `*Foreach[...]` need
   `# type: ignore[valid-type]` (a core implementation would exempt templates).
-- Type function classes must live in an imported module and must not be
-  generic.
+- Type function classes must not be generic (that part is normative). Living in
+  an imported module is a prototype limitation only: a core implementation would
+  defer the annotation instead.
 - Recursion is bounded by 256 application steps.
+- A generic function such as `def choose[*Ts](*xs: *Ts) -> Unions[*Ts]` keeps
+  the application open in its signature. The plugin re-evaluates it from the
+  call-site hook once inference has supplied concrete arguments, so calls
+  yield the real result (`int | float | str`) instead of an opaque node.
+  mypy does not let a plugin observe substitution itself, so the same
+  substitution written elsewhere (a variable annotation, a class body) stays
+  opaque. Set `DECLARATIVE_TYPE_FUNCTIONS_DEBUG=1` to trace evaluation; every
+  give-up is reported as `degraded #N: <reason>` so a new gap is visible
+  instead of only showing up as an opaque node.

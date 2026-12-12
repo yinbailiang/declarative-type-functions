@@ -265,9 +265,13 @@ type IntStr = List[int, str]   # tuple[list[int], list[str]]
 
 ### 定义顺序
 
-求值规则来自 `__class_getitem__` 的签名，因此该签名必须已完成分析。V1 要求类型函数类
-定义在被导入的独立模块中；若分析使用点时还无法取得已分析的类型函数重载签名（例如类型
-函数类与使用点位于同一模块，或存在自引用），检查器必须报错，不得静默回退为 `Any`。
+类型函数就是普通定义，不带任何顺序或导入要求：它可以先用后定义、可以与使用点同处
+一个模块，其重载也可以引用该类自身。求值确实需要 `__class_getitem__` 的签名，因此
+当检查器在签名尚未完成分析时就遇到使用点时，必须推迟（defer）所在定义并重试，正如
+它处理其他依赖顺序的标注那样；不得静默回退为 `Any`。
+
+把类型函数放在被导入的独立模块中**是推荐做法，而非规范要求**：这样使用点被分析时
+签名总是完整的，无需推迟。概念验证只支持这种安排（见「参考实现」）。
 
 ### 终止性与一致性
 
@@ -288,7 +292,7 @@ type IntStr = List[int, str]   # tuple[list[int], list[str]]
 * 类型函数应用，以及 `tuple[...]` 模板中的解包（含 `tuple[A, *tuple[B, C]]`
   的展平与空元组的展开）；
 * 具体实参与开放实参的别名；
-* 无匹配重载与定义顺序；
+* 无匹配重载，以及定义顺序（先用后定义与同模块定义都必须可行）；
 * 至少 256 步的递归用例必须在任何实现上完成求值；
 * 与具体结果的 `Unpack` 的交互。
 
@@ -391,6 +395,12 @@ class Fold:
         cls, args: TypeFormTuple[Func, Last]
     ) -> TypeForm[Last]: ...
 
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction](
+        cls, args: TypeForm[Func]
+    ) -> TypeForm[Never]: ...
+
     @classmethod
     def __class_getitem__(cls, args: Any) -> Any:
         raise NotImplementedError
@@ -406,12 +416,17 @@ Fold[ToUnion, int, str]        # int | str
 Fold[ToUnion, int, str, bytes] # int | str | bytes
 Unions[int, str]               # int | str
 Unions[int]                    # int
+Fold[ToUnion]                  # Never
 ```
 
 折叠是左结合的：每一步把 `Func` 应用于累加器与下一个元素，因此
 `Fold[ToUnion, int, str, bytes]` 等价于 `ToUnion[ToUnion[int, str], bytes]`。
 注意 `T1 | T2` 解析为联合节点而不是具名类型，代换必须递归进联合的元素；概念验证
 实现在模板与载荷两处都处理 `UnionType`。
+
+没有操作数时无可合并，结果是空联合：`Fold[ToUnion]` 即 `Never`；当 `Ts` 为空时
+`Unions[*Ts]` 是不可居留类型，而不是错误。要求至少一个操作数的类型函数可以在自己的
+签名里约束，如下例中的 `def choose[T, *Ts](...)`。
 
 ### 解包具体结果
 
@@ -421,6 +436,84 @@ Unions[int]                    # int
 type Concrete = tuple[*Foreach[ToList, int, str]]
 # tuple[list[int], list[str]]
 ```
+
+### 皮亚诺自然数
+
+数据与函数仍然分离：`Zero`/`Succ[N]` 是普通泛型类，加法在第一个操作数上递归。除了
+前面的规则，这个例子唯一额外用到的就是 `Succ[N]` 这种**结构性模式匹配**。
+
+```python
+class Zero: ...
+class Succ[N]: ...
+
+class Add:
+    @overload
+    @classmethod
+    def __class_getitem__[M](cls, args: TypeFormTuple[Zero, M]) -> TypeForm[M]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[N, M](
+        cls, args: TypeFormTuple[Succ[N], M]
+    ) -> TypeForm[Succ[Add[N, M]]]: ...
+```
+
+求值结果，其中数就是 `Succ` 链的长度：
+
+```python
+Add[Zero, Zero]                                 # Zero
+Add[Zero, Succ[Succ[Zero]]]                     # Succ[Succ[Zero]]
+Add[Succ[Succ[Zero]], Zero]                     # Succ[Succ[Zero]]
+Add[Succ[Succ[Zero]], Succ[Succ[Succ[Zero]]]]   # 五
+```
+
+`Mul` 不需要任何新东西：它的结果模板调用 `Add`（`Add[M, Mul[N, M]]`），顺带展示了
+在另一个应用内部嵌套求值。加法按第一个操作数的 `Succ` 数消耗步数，因此百量级的乘积就
+会接近 256 步下限——这提醒我们燃料上限是真实约束，而不是形式条款。
+
+`Zero` 也可以写成 PEP 661 的 sentinel（`Zero = sentinel("Zero")`）：sentinel 是既可作
+值、又可作类型的单例，所以无需为它专门定义一个类。本 PEP 不依赖这个选择，列出它只是
+说明两个特性可以叠加。
+
+### 谓词与条件分支
+
+谓词是返回布尔字面量的类型函数，条件分支则根据它选择结果：
+
+```python
+class IsZero:
+    @overload
+    @classmethod
+    def __class_getitem__(cls, args: TypeForm[Zero]) -> TypeForm[Literal[True]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[N](
+        cls, args: TypeForm[Succ[N]]
+    ) -> TypeForm[Literal[False]]: ...
+
+class If:
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[Literal[True], A, B]
+    ) -> TypeForm[A]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[Literal[False], A, B]
+    ) -> TypeForm[B]: ...
+```
+
+```python
+If[IsZero[Zero], int, str]         # int
+If[IsZero[Succ[Zero]], int, str]   # str
+```
+
+前面的规则在这里有两个直接后果。其一，**实参本身可以是应用**（`If` 里的
+`IsZero[Zero]`），因此求值实参要先于匹配外层重载。其二，让 `If` 有用的是**谓词**，
+而谓词需要判断相等；任意类型之间没有相等判断，但任何可以被结构拆解的编码都能写出相等：
+`Eq[Succ[N], Succ[M]]` 归约为 `Eq[N, M]`，直到基例。毫无共同结构的类型只能靠穷举比较。
 
 ## 向后兼容性
 
@@ -439,11 +532,14 @@ type Concrete = tuple[*Foreach[ToList, int, str]]
    运行时 `C[X]` 传入的是 `X` 而不是 `(X,)`，这正是需要两种拼写的原因。
 3. **模板**：`F[A]` 表示应用，`tuple[..., *T, ...]` 表示拼接；用 `Foreach` 演示递归与
    `tuple[()]` 终止。
+4. **组合**：结果可以作为实参再被消费（`If[IsZero[N], A, B]`），这说明求值是自内向外
+   的，并且一个应用本身就是一个类型。
 
 对库作者的建议：
 
 * 类型函数类**不要**声明类级类型形参（见「术语」）；检查器会对此报错。
-* 把类型函数声明放在独立模块，保证使用点分析时签名已就绪（见「定义顺序」）。
+* 把类型函数声明放在独立模块是推荐做法而非要求，这样使用点分析时签名已经就绪
+  （见「定义顺序」）。
 * 未实现本 PEP 的检查器会把 `C[...]` 擦除为 `C`（见「动机」），因此 `C` 作为普通类型
   应至少无害；必要时让它实现一个表示“未求值”的协议，并在文档里说明该形式只在支持
   本 PEP 的检查器上具有变换语义。
@@ -456,7 +552,13 @@ type Concrete = tuple[*Foreach[ToList, int, str]]
 * 按“`__class_getitem__` 重载返回 `TypeForm`”这一结构特征识别类型函数类；
 * 匹配 `TypeForm[T]` 与 `TypeFormTuple[...]` 两种模式；
 * 执行代换、`Apply`/`Spread` 求值与别名使用点的规范化；
-* 支持具体应用，并把开放应用保持为不透明。
+* 支持具体应用，并把开放应用保持为不透明；
+* 当泛型函数的返回类型只在推断之后才变具体时，在调用点对其求值。插件无法观察到
+  检查器自身的代换过程，因此原型改为在调用钩子里对已代入的节点求值；核心实现应当
+  在代换时求值，这样标注与类体中的同类情形也能覆盖。
+
+作为插件，它无法推迟（defer）标注，因此只支持「定义顺序」中的推荐安排；签名尚未
+完成分析时它会报错。核心实现应当改为推迟。
 
 该插件是该规则可实现性的证据；而一个 PEP 需要在至少一个主流检查器中提供核心实现
 （理想情况下还应有第二个）。PEP 747 在 mypy 与 Pyright 中的实现提供了必要的
