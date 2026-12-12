@@ -64,6 +64,7 @@ from mypy.types import (
     TypeVarTupleType,
     TypeVarType,
     UnboundType,
+    UnionType,
     UnpackType,
     get_proper_type,
 )
@@ -523,6 +524,8 @@ class _Evaluator:
             for item in p.items:
                 items.extend(self.eval_tuple_item(item))
             return TupleType(items, self.fallback)
+        if isinstance(p, UnionType):
+            return UnionType.make_union([self.eval_payload(i) for i in p.items])
         if isinstance(p, Instance):
             if p.type.fullname == APPLICATION_FULLNAME:
                 return self.eval_application(p)
@@ -621,6 +624,8 @@ class _TemplateEvaluator:
             return self.analyze(t)
         if isinstance(t, TupleType):
             return TupleType(self.eval_tuple_args(list(t.items)), self.base.fallback)
+        if isinstance(t, UnionType):
+            return UnionType.make_union([self.eval_template(i) for i in t.items])
         return self.base.eval_payload(t)
 
     def eval_args(self, args: Sequence[Type]) -> list[Type]:

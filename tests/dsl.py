@@ -13,6 +13,10 @@ class ToList:
     def __class_getitem__[T](cls, args: TypeForm[T]) -> TypeForm[list[T]]:
         return list[T]
 
+class ToUnion:
+    @classmethod
+    def __class_getitem__[T1, T2](cls, args: TypeFormTuple[T1, T2]) -> TypeForm[T1 | T2]:
+        raise NotImplementedError
 
 class Foreach:
     @overload
@@ -33,3 +37,24 @@ class Foreach:
 
 
 type Lists[*Ts] = Foreach[ToList, *Ts]
+
+
+class Fold:
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, First, Second, *Rest](
+        cls, args: TypeFormTuple[Func, First, Second, *Rest]
+    ) -> TypeForm[Fold[Func, Func[First, Second], *Rest]]: ...  # type: ignore[valid-type]
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, Last](
+        cls, args: TypeFormTuple[Func, Last]
+    ) -> TypeForm[Last]: ...
+
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> Any:
+        raise NotImplementedError
+
+
+type Unions[*Ts] = Fold[ToUnion, *Ts]

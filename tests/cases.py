@@ -5,7 +5,7 @@
 
 from typing import cast, reveal_type
 
-from dsl import Foreach, Lists, ToList
+from dsl import Fold, Foreach, Lists, ToList, ToUnion, Unions
 
 a = cast(ToList[int], None)
 reveal_type(a)  # list[int]
@@ -31,6 +31,24 @@ reveal_type(g)  # tuple[list[int], list[str]]
 # Nested applications evaluate inside other generic types.
 h = cast(list[Foreach[ToList, int, str]], None)
 reveal_type(h)  # list[tuple[list[int], list[str]]]
+
+# Binary type functions work as ordinary two-argument applications.
+u = cast(ToUnion[int, str], None)
+reveal_type(u)  # int | str
+
+# Fold reduces left: Func[First, Second] then Func[..., Next].
+v = cast(Fold[ToUnion, int, str], None)
+reveal_type(v)  # int | str
+
+w = cast(Fold[ToUnion, int, str, bytes], None)
+reveal_type(w)  # int | str | bytes
+
+# The same fold behind a lazy alias.
+t = cast(Unions[int, str], None)
+reveal_type(t)  # int | str
+
+s = cast(Unions[int, str, bytes], None)
+reveal_type(s)  # int | str | bytes
 
 
 # An application whose arguments are still open stays opaque instead of

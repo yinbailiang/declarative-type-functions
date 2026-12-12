@@ -439,6 +439,55 @@ Foreach[ToList, int, str]        # tuple[list[int], list[str]]
 Foreach[ToList, int, str, bytes] # tuple[list[int], list[str], list[bytes]]
 ```
 
+### `Fold`: variadic reduction
+
+`Foreach` maps; `Fold` reduces. Both use the same two rules — a type-variable
+application and template recursion:
+
+```python
+class ToUnion:
+    @classmethod
+    def __class_getitem__[T1, T2](
+        cls, args: TypeFormTuple[T1, T2]
+    ) -> TypeForm[T1 | T2]: ...
+
+
+class Fold:
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, First, Second, *Rest](
+        cls, args: TypeFormTuple[Func, First, Second, *Rest]
+    ) -> TypeForm[Fold[Func, Func[First, Second], *Rest]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, Last](
+        cls, args: TypeFormTuple[Func, Last]
+    ) -> TypeForm[Last]: ...
+
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> Any:
+        raise NotImplementedError
+
+
+type Unions[*Ts] = Fold[ToUnion, *Ts]
+```
+
+Evaluations:
+
+```python
+Fold[ToUnion, int, str]        # int | str
+Fold[ToUnion, int, str, bytes] # int | str | bytes
+Unions[int, str]               # int | str
+Unions[int]                    # int
+```
+
+The fold is left-associative: each step applies `Func` to the accumulator and
+the next element, so `Fold[ToUnion, int, str, bytes]` becomes
+`ToUnion[ToUnion[int, str], bytes]`. Note that `T1 | T2` parses as a union node
+rather than a named type, so substitution must recurse into union items; the
+reference implementation evaluates `UnionType` in both templates and payloads.
+
 ### Unpacking a concrete result
 
 No special rule is needed: once an application evaluates to a tuple type,

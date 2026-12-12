@@ -366,6 +366,53 @@ Foreach[ToList, int, str]        # tuple[list[int], list[str]]
 Foreach[ToList, int, str, bytes] # tuple[list[int], list[str], list[bytes]]
 ```
 
+### `Fold`：变长归约
+
+`Foreach` 做映射，`Fold` 做归约。两者都只用到两条规则——类型变量应用与模板递归：
+
+```python
+class ToUnion:
+    @classmethod
+    def __class_getitem__[T1, T2](
+        cls, args: TypeFormTuple[T1, T2]
+    ) -> TypeForm[T1 | T2]: ...
+
+
+class Fold:
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, First, Second, *Rest](
+        cls, args: TypeFormTuple[Func, First, Second, *Rest]
+    ) -> TypeForm[Fold[Func, Func[First, Second], *Rest]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[Func: TypeFunction, Last](
+        cls, args: TypeFormTuple[Func, Last]
+    ) -> TypeForm[Last]: ...
+
+    @classmethod
+    def __class_getitem__(cls, args: Any) -> Any:
+        raise NotImplementedError
+
+
+type Unions[*Ts] = Fold[ToUnion, *Ts]
+```
+
+求值结果：
+
+```python
+Fold[ToUnion, int, str]        # int | str
+Fold[ToUnion, int, str, bytes] # int | str | bytes
+Unions[int, str]               # int | str
+Unions[int]                    # int
+```
+
+折叠是左结合的：每一步把 `Func` 应用于累加器与下一个元素，因此
+`Fold[ToUnion, int, str, bytes]` 等价于 `ToUnion[ToUnion[int, str], bytes]`。
+注意 `T1 | T2` 解析为联合节点而不是具名类型，代换必须递归进联合的元素；概念验证
+实现在模板与载荷两处都处理 `UnionType`。
+
 ### 解包具体结果
 
 不需要特殊规则：一旦应用求值为元组类型，普通的 `Unpack` 即可适用。
