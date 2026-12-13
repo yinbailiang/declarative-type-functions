@@ -776,11 +776,14 @@ Being a plugin, it cannot defer annotations, so it supports only the
 recommended arrangement in "Definition order" and reports an error when a
 signature is not analyzed yet. A core implementation would defer instead.
 
-The `pyright-dtf` prototype implements the same structural matching relation
-inside Pyright's evaluator. Its reference fuel policy allows 4096 application
-steps by default (overridable through
-`PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT`) and also bounds recursive evaluation
-depth; these values are implementation policy, not PEP requirements.
+The [pyright-dtf](https://github.com/yinbailiang/pyright-dtf) prototype
+implements the same structural matching relation inside Pyright's evaluator.
+Its reference fuel policy allows 4096 application steps by default (overridable
+through `PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT`) and also bounds recursive
+evaluation depth; these values are implementation policy, not PEP requirements.
+The [pyfunctional](https://github.com/yinbailiang/pyfunctional) repository
+contains runnable examples of `TypeEq`, index sequences, `IMap`, `Enumerate`,
+`Select`, Peano arithmetic, and runtime/static alignment.
 
 The plugin and the Pyright prototype are evidence that the rule is
 implementable; a PEP needs a core implementation in at least one major checker

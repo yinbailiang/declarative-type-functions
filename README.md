@@ -8,6 +8,14 @@ The package is distributed as `declarative-type-functions`; the import package
 is `declarativetypefunctions`. Prebuilt wheels and source archives are
 published in the [releases](https://github.com/yinbailiang/DeclarativeTypeFunctions/releases).
 
+## Examples and implementation
+
+- [pyright-dtf](https://github.com/yinbailiang/pyright-dtf) — structural
+  matching and evaluation inside Pyright; current reference implementation
+- [pyfunctional](https://github.com/yinbailiang/pyfunctional) — runnable DTF
+  examples (`TypeEq`, `MakeIndexSquence`, `IMap`, `Enumerate`, `Select`, Peano
+  arithmetic, tuple operations, and runtime/static alignment)
+
 A **type function** is any class whose `__class_getitem__` overloads return
 `TypeForm[R]`. In a type position, `C[X1, ..., Xn]` is replaced by `R` after the
 pattern bindings are substituted:

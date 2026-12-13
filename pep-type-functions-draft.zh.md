@@ -657,9 +657,12 @@ Select[tuple[Literal[2], Literal[0]], *Some]
 作为插件，它无法推迟（defer）标注，因此只支持「定义顺序」中的推荐安排；签名尚未
 完成分析时它会报错。核心实现应当改为推迟。
 
-`pyright-dtf` 原型在 Pyright evaluator 中实现了同一套结构匹配关系。其参考燃料策略
-默认允许 4096 步应用（可通过 `PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT` 覆盖），并限制
-递归求值深度；这些值属于实现策略，而非 PEP 要求。
+[pyright-dtf](https://github.com/yinbailiang/pyright-dtf) 原型在 Pyright
+evaluator 中实现了同一套结构匹配关系。其参考燃料策略默认允许 4096 步应用（可通过
+`PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT` 覆盖），并限制递归求值深度；这些值属于
+实现策略，而非 PEP 要求。[pyfunctional](https://github.com/yinbailiang/pyfunctional)
+仓库提供了可运行的 `TypeEq`、索引序列、`IMap`、`Enumerate`、`Select`、皮亚诺算术
+以及运行时/静态对齐示例。
 
 插件与 Pyright 原型都是该规则可实现性的证据；而一个 PEP 需要在至少一个主流检查器中
 提供核心实现（理想情况下还应有第二个）。PEP 747 已是 Final，且 mypy 与 Pyright 都已

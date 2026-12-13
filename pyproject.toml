@@ -14,7 +14,9 @@ dependencies = [
 ]
 
 [project.urls]
-Repository = "https://github.com/yinbailiang/DeclarativeTypeFunctions"
+Repository = "https://github.com/yinbailiang/declarative-type-functions"
+Implementation = "https://github.com/yinbailiang/pyright-dtf"
+Examples = "https://github.com/yinbailiang/pyfunctional"
 
 [tool.mypy]
 plugins = ["declarativetypefunctions.plugin"]
@@ -40,7 +42,7 @@ build-backend = "uv_build"
 
 [dependency-groups]
 dev = [
-    "pyright-dtf==1.1.415",
+    "pyright-dtf[nodejs]==1.1.415.post5",
 ]
 
 # The distribution is named "declarative-type-functions", but the import
