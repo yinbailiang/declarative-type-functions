@@ -57,12 +57,20 @@ dependencies = [
     { name = "ruff" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "pyright-dtf" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "mypy", specifier = ">=2.4.1" },
     { name = "pyright", specifier = ">=1.1.414" },
     { name = "ruff", specifier = ">=0.17.7" },
 ]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pyright-dtf", specifier = "==1.1.415" }]
 
 [[package]]
 name = "librt"
@@ -173,6 +181,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/e1/1b/244c7b710031ada80f27e579ec20d28a2285dfc318fed0339866b1047f12/pyright-1.1.414.tar.gz", hash = "sha256:523c0a97c60da6333234955c277730c9cf4f5bd6d5399e7b7d2b0fc5d3599524", size = 4154638, upload-time = "2026-09-10T12:26:53.181Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/d7/ba/18b6e682ead424ad24bcc134339ae5d1b931cd9ae260540592a058a91279/pyright-1.1.414-py3-none-any.whl", hash = "sha256:2a6b4b3298c9eec174c5ed83bd338de6eee82df2992f3e1930e6199d381be36f", size = 6225049, upload-time = "2026-09-10T12:26:51.427Z" },
+]
+
+[[package]]
+name = "pyright-dtf"
+version = "1.1.415"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "nodeenv" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/91/eb/62428aa8dabcb727480adf8238127b8769699ad94f3f0a729282823e1a01/pyright_dtf-1.1.415.tar.gz", hash = "sha256:be417459192c8f2db8a849ca689094da1116d0b455f37e0e222067775ec56421", size = 4351348, upload-time = "2026-12-13T00:46:14.029Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/93/83/b63c8bca1e5311a09a6a3bedf9f6deb6e35c88876422e8f51681a4bb0592/pyright_dtf-1.1.415-py3-none-any.whl", hash = "sha256:ff1f3dd3f41c1ff0dc3285134ccd4c33e365f62f0dc2ce5a94da2803a33c0856", size = 6511488, upload-time = "2026-12-13T00:46:12.06Z" },
 ]
 
 [[package]]
