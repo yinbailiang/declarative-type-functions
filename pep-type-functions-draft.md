@@ -186,8 +186,10 @@ parameters.
 **Type function overload**: one such overload. Its `args` parameter is a
 *pattern* over the subscription arguments:
 
-* `TypeForm[T]` matches one subscription argument; `T` binds to the entity that
-  the argument denotes.
+* `TypeForm[T]` matches one subscription argument. `T` may be a type variable,
+  a concrete type, or a nested structural pattern such as
+  `tuple[T, *Rest]` or `Box[T, *Rest]`; a type variable binds to the entity
+  that the argument denotes.
 * `TypeFormTuple[T1, ..., Tn]` matches the **argument list**. At most one
   `*Ts` may appear, in any position. Fixed slots before and after it match
   positionally; `*Ts` captures the zero or more arguments between them. The
