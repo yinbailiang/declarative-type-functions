@@ -160,14 +160,18 @@ PEP 681 表明，库可以用一个标记加上规定形状的签名来声明检
 实参的一个*模式*：
 
 * `TypeForm[T]` 匹配单个下标实参，`T` 绑定到该实参所指称的实体。
-* `TypeFormTuple[T1, ..., Tn]` 匹配**下标实参列表**：槽位数必须与实参个数一致；带尾部
-  `*Ts` 时匹配“固定槽位数 + 任意长度”的列表，`*Ts` 取 1 个元素即匹配 1 个实参。
-  `TypeFormTuple` 是“由类型表单构成的实参列表”的静态拼写，其元素语义为
+* `TypeFormTuple[T1, ..., Tn]` 匹配**下标实参列表**。最多只能出现一个 `*Ts`，位置
+  不限。它前面的固定槽位和后面的固定槽位分别按位置匹配；`*Ts` 捕获两者之间的零个
+  或多个实参。槽位本身也是模式：可以是泛型类（`Box[T, *Ts]`）、元组
+  （`tuple[T, *Ts]`）或 `Callable`，匹配会递归进入其内部结构。`TypeFormTuple` 是
+  “由类型表单构成的实参列表”的静态拼写，其元素语义为
   `tuple[TypeForm[T1], ..., TypeForm[Tn]]`。
 
-订阅点不可能有 0 个实参：`C[]` 是语法错误，`C[()]` 是“一个空元组实参”。因此
-`TypeFormTuple[*Ts]` 在 `*Ts` 为空时不匹配任何可由源码写出的订阅；它只可能作为内部
-代换的中间态出现，本 PEP 不赋予其语义。
+订阅点不可能有 0 个实参：`C[]` 是语法错误，`C[()]` 是“一个空元组实参”。因此只有
+`*Ts` 一个槽位的 `TypeFormTuple[*Ts]` 在捕获为空时不匹配任何可由源码写出的订阅；它
+只可能作为内部代换的中间态出现，本 PEP 不赋予其语义。若 `*Ts` 两侧有固定槽位，空
+捕获是允许的：`TypeFormTuple[T, *Ts, U]` 匹配 `(A, B)` 时，`T = A`、`U = B`、
+`Ts` 为空。
 
 静态计数按**语法实参列表**，而不是运行期形状：`C[X, Y]` 传入元组 `(X, Y)`，`C[X]`
 传入 `X`，但 `C[X,]` 静态上是一个实参而运行期传入 `(X,)`。库实现应按 PEP 560 的
@@ -186,12 +190,12 @@ PEP 681 表明，库可以用一个标记加上规定形状的签名来声明检
 当类型检查器分析类型表达式 `C[A1, ..., An]`，且符号 `C` 解析为一个类型函数类时，它
 不把该表达式当作 `C` 的实例，而是执行以下步骤：
 
-1. 选择第一个 `args` 模式与实参元组 `(A1, ..., An)` 相匹配的类型函数重载。匹配过程会
-   绑定类型变量与类型变量元组；具体模式必须结构性地匹配。V1 采用有序的、首个匹配的
-   派发（first-match dispatch）；基于子类型的派发不属于该匹配关系。绑定把类型变量
-   绑定到实参所指称的实体：`args: TypeForm[Func]` 的实参 `ToList` 使 `Func` 绑定为
-   类型 `ToList`（因而该标注成立：`type[ToList]` 是 `TypeForm[ToList]` 的子类型）；
-   `TypeFormTuple[...]` 的每个槽位按同样方式绑定。
+1. 使用下文的**结构匹配**关系，选择第一个 `args` 模式与实参元组 `(A1, ..., An)`
+   相匹配的类型函数重载。匹配过程会绑定类型变量与类型变量元组。V1 采用有序的、首个
+   匹配的派发（first-match dispatch）；基于子类型的派发不属于该匹配关系。绑定把
+   类型变量绑定到实参所指称的实体：`args: TypeForm[Func]` 的实参 `ToList` 使 `Func`
+   绑定为类型 `ToList`（因而该标注成立：`type[ToList]` 是 `TypeForm[ToList]` 的
+   子类型）；`TypeFormTuple[...]` 的每个槽位按同样方式绑定。
 2. 把绑定代入该重载的返回类型。
 3. 对所得 `TypeForm[R]` 的载荷 `R` 求值：
    * 类型函数应用（`F[A]`）按「类型函数应用」求值；
@@ -203,6 +207,40 @@ PEP 681 表明，库可以用一个标记加上规定形状的签名来声明检
 仅当所选重载与全部实参都是具体的时候，才进行求值。若任一实参是开放的 `TypeVar` 或
 `TypeVarTuple`，该表达式就保持为未求值的应用（一个不透明类型），在需要具体类型的位置
 使用它时可能产生诊断。
+
+### 结构匹配
+
+匹配是模式类型与实际类型之间的确定、递归关系。它只绑定模式变量，不会对 union 做
+分发。
+
+**类型变量。** 模式 `T` 把 `T` 绑定到实际类型。若同一重载中 `T` 再次出现，例如
+`TypeFormTuple[T, T]`，则后续出现必须与第一次绑定结构相同。比较前会规范化别名目标；
+带界或约束的类型形参必须接受实际类型。这个重复变量规则本身就是类型相等所需的原语，
+不需要专门的相等类型函数。
+
+**序列。** 实参列表、元组元素、泛型类型实参和 Callable 参数共用同一条序列规则。
+最多只能有一个变长项（`*Ts` 或未打包的 `TypeVarTuple`）；它前面的固定项和后面的
+固定项按位置匹配，变长项绑定到捕获项的元组。出现多个变长项时不匹配。只有变长项而
+没有固定项时，顶层 `TypeFormTuple` 不允许空捕获（见「术语」）；嵌套的元组、泛型和
+Callable 位置允许空捕获。被捕获的元组元素必须是有限的：`tuple[int, ...]` 的元素
+这类无界元素不能被 `*Ts` 捕获。被捕获的 Callable 参数必须是普通位置参数。
+
+**泛型类。** 模式类只能匹配同一个泛型类，不能匹配子类或形状相同的无关类。其类型
+实参按序列规则递归匹配。未参数化的模式类可以匹配任意特化。元组模式还会区分固定
+元素与无界元素。
+
+**Callable。** `Callable[P, R]` 把 `P` 绑定到实际参数列表，再匹配 `R`。具体模式按
+位置匹配参数类别和类型；变长 `TypeVarTuple` 捕获剩余的普通位置参数。
+`Callable[..., R]` 忽略参数列表，只匹配 `R`。
+
+**字面量与 union。** 字面量值必须完全相同：`Literal[0]` 不匹配 `Literal[False]`
+或 `int`。union 模式或实际类型只有在两个 union 结构完全相同时才匹配；V1 不跨
+union 成员分发变量。实际类型为 `Any` 或 `Unknown` 时可以匹配具体模式，但不引入
+绑定；类型变量模式则像普通实际类型一样绑定它们。
+
+开放类型变量和类型变量元组可以在匹配时被绑定，不会使模式失败；它们会使结果应用
+保持开放，因此求值保持不透明（见「类型位置上的求值」）。匹配从不猜测类型，也不做
+符号代换。
 
 ### 类型函数应用
 
@@ -290,6 +328,8 @@ type IntStr = List[int, str]   # tuple[list[int], list[str]]
 
 * 单实参与多实参下标；
 * 精确、变长与递归的重载模式；
+* 中间位置的变长槽位、嵌套位置的空捕获，以及重复模式变量（`TypeEq`）；
+* 嵌套元组、泛型类与 Callable 的结构模式；
 * 类型函数应用，以及 `tuple[...]` 模板中的解包（含 `tuple[A, *tuple[B, C]]`
   的展平与空元组的展开）；
 * 具体实参与开放实参的别名；
@@ -513,8 +553,61 @@ If[IsZero[Succ[Zero]], int, str]   # str
 
 前面的规则在这里有两个直接后果。其一，**实参本身可以是应用**（`If` 里的
 `IsZero[Zero]`），因此求值实参要先于匹配外层重载。其二，让 `If` 有用的是**谓词**，
-而谓词需要判断相等；任意类型之间没有相等判断，但任何可以被结构拆解的编码都能写出相等：
-`Eq[Succ[N], Succ[M]]` 归约为 `Eq[N, M]`，直到基例。毫无共同结构的类型只能靠穷举比较。
+而谓词需要判断相等。重复变量规则可以直接表达它：
+
+```python
+class TypeEq:
+    @overload
+    @classmethod
+    def __class_getitem__[T](
+        cls, args: TypeFormTuple[T, T]
+    ) -> TypeForm[Literal[True]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[A, B]
+    ) -> TypeForm[Literal[False]]: ...
+```
+
+第一个重载把 `T` 绑定到第一个实参，并且只在第二个实参与其结构完全相同时接受；第二个
+重载是兜底。别名目标会被规范化，所以当 `Some` 展开为 `tuple[A, B, C]` 时，
+`TypeEq[Some, tuple[A, B, C]]` 为真。结构编码的相等判断仍然适合递归场景
+（`Eq[Succ[N], Succ[M]]` 归约为 `Eq[N, M]`），但重复变量规则是更通用的原语。
+
+### 结构化选择
+
+嵌套元组模式加上同一套序列规则，可以实现 C++ 风格的索引选择（`Get` 是皮亚诺
+示例中的元组索引类型函数）：
+
+```python
+class Select:
+    @overload
+    @classmethod
+    def __class_getitem__[*Values](
+        cls, args: TypeFormTuple[tuple[()], *Values]
+    ) -> TypeForm[tuple[()]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[I, *Idx, T, *Values](
+        cls, args: TypeFormTuple[tuple[I, *Idx], T, *Values]
+    ) -> TypeForm[
+        tuple[Get[I, T, *Values], *Select[tuple[*Idx], T, *Values]]
+    ]: ...
+```
+
+若 `Some = tuple[A, B, C]`，第一个实参匹配 `tuple[I, *Idx]`，绑定
+`I = Literal[2]`、`Idx = tuple[Literal[0]]`；其余实参由 `*Values` 捕获。模板先应用
+`Get`，再对空索引元组递归，由第一个重载终止：
+
+```python
+Select[tuple[Literal[2], Literal[0]], *Some]
+# -> tuple[C, A]
+```
+
+这正是一个展开后的 `std::index_sequence` 循环，也说明嵌套序列匹配与固定、有序的
+匹配关系缺一不可。
 
 ## 向后兼容性
 
@@ -551,7 +644,8 @@ If[IsZero[Succ[Zero]], int, str]   # str
 本草案附带一个概念验证（proof-of-concept）的 mypy 插件。它：
 
 * 按“`__class_getitem__` 重载返回 `TypeForm`”这一结构特征识别类型函数类；
-* 匹配 `TypeForm[T]` 与 `TypeFormTuple[...]` 两种模式；
+* 匹配 `TypeForm[T]` 与 `TypeFormTuple[...]`，包括嵌套元组、泛型类、Callable、
+  重复变量与中间位置的变长捕获；
 * 执行代换、`Apply`/`Spread` 求值与别名使用点的规范化；
 * 支持具体应用，并把开放应用保持为不透明；
 * 当泛型函数的返回类型只在推断之后才变具体时，在调用点对其求值。插件无法观察到
@@ -561,9 +655,13 @@ If[IsZero[Succ[Zero]], int, str]   # str
 作为插件，它无法推迟（defer）标注，因此只支持「定义顺序」中的推荐安排；签名尚未
 完成分析时它会报错。核心实现应当改为推迟。
 
-该插件是该规则可实现性的证据；而一个 PEP 需要在至少一个主流检查器中提供核心实现
-（理想情况下还应有第二个）。PEP 747 已是 Final，且 mypy 与 Pyright 都已实现，因此
-`TypeForm` 基础已经就位；本 PEP 增加的是其上的**求值规则**。
+`pyright-dtf` 原型在 Pyright evaluator 中实现了同一套结构匹配关系。其参考燃料策略
+默认允许 4096 步应用（可通过 `PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT` 覆盖），并限制
+递归求值深度；这些值属于实现策略，而非 PEP 要求。
+
+插件与 Pyright 原型都是该规则可实现性的证据；而一个 PEP 需要在至少一个主流检查器中
+提供核心实现（理想情况下还应有第二个）。PEP 747 已是 Final，且 mypy 与 Pyright 都已
+实现，因此 `TypeForm` 基础已经就位；本 PEP 增加的是其上的**求值规则**。
 
 ## 被否决的想法
 

@@ -188,17 +188,22 @@ parameters.
 
 * `TypeForm[T]` matches one subscription argument; `T` binds to the entity that
   the argument denotes.
-* `TypeFormTuple[T1, ..., Tn]` matches the **argument list**: the number of
-  slots must equal the number of arguments; with a trailing `*Ts` it matches a
-  list of "fixed slots plus any length", and `*Ts` with one element matches one
-  argument. `TypeFormTuple` is the static spelling of "an argument list made of
-  type forms"; element-wise it means
+* `TypeFormTuple[T1, ..., Tn]` matches the **argument list**. At most one
+  `*Ts` may appear, in any position. Fixed slots before and after it match
+  positionally; `*Ts` captures the zero or more arguments between them. The
+  slots are themselves patterns: a slot may name a generic class
+  (`Box[T, *Ts]`), a tuple (`tuple[T, *Ts]`), or a `Callable`; matching recurses
+  into the nested structure. `TypeFormTuple` is the static spelling of "an
+  argument list made of type forms"; element-wise it means
   `tuple[TypeForm[T1], ..., TypeForm[Tn]]`.
 
 A subscription can never have zero arguments: `C[]` is a syntax error, and
-`C[()]` is "one empty tuple argument". Hence `TypeFormTuple[*Ts]` with an empty
-`*Ts` matches no subscription that can be written in source; it can only occur
-as an intermediate state of substitution, and this PEP gives it no meaning.
+`C[()]` is "one empty tuple argument". Hence `TypeFormTuple[*Ts]` containing
+only the variadic slot matches no subscription that can be written in source
+when the capture is empty; it can only occur as an intermediate state of
+substitution, and this PEP gives it no meaning. When fixed slots surround
+`*Ts`, an empty capture is allowed: `TypeFormTuple[T, *Ts, U]` matches
+`(A, B)` with `T = A`, `U = B`, and `Ts` empty.
 
 Static counting follows the **syntactic argument list**, not the runtime shape:
 `C[X, Y]` passes the tuple `(X, Y)` and `C[X]` passes `X`, but `C[X,]` is one
@@ -224,8 +229,8 @@ When a type checker analyzes the type expression `C[A1, ..., An]` and the symbol
 instance of `C`; it performs these steps:
 
 1. Select the first type function overload whose `args` pattern matches the
-   argument tuple `(A1, ..., An)`. Matching binds type variables and type
-   variable tuples; concrete patterns must match structurally. V1 uses ordered,
+   argument tuple `(A1, ..., An)` using the structural matching relation below.
+   Matching binds type variables and type variable tuples. V1 uses ordered,
    first-match dispatch; subtype-based dispatch is not part of the matching
    relation. Binding assigns a type variable to the entity denoted by the
    argument: the argument `ToList` of `args: TypeForm[Func]` binds `Func` to the
@@ -246,6 +251,52 @@ Evaluation happens only when the selected overload and all arguments are
 concrete. If any argument is an open `TypeVar` or `TypeVarTuple`, the expression
 stays an unevaluated application (an opaque type), and using it where a concrete
 type is required may produce a diagnostic.
+
+### Structural matching
+
+Matching is a deterministic, recursive relation between a pattern and an actual
+type. It binds pattern variables and never distributes over unions.
+
+**Type variables.** A pattern `T` binds `T` to the actual type. If `T` occurs
+again in the same overload, as in `TypeFormTuple[T, T]`, the second occurrence
+must be structurally identical to the first. Alias targets are normalized before
+comparison, and a bound or constrained type parameter must accept the actual
+type. This repeated-variable rule is itself the primitive needed for type
+equality and does not require a special equality type function.
+
+**Sequences.** Argument lists, tuple elements, generic type arguments, and
+Callable parameters use one sequence rule. At most one variadic item (a `*Ts` or
+an unpacked `TypeVarTuple`) may appear. Fixed items before and after it match
+positionally; the variadic item binds to the tuple of captured items. Multiple
+variadic items are rejected. A single variadic item with no fixed items may not
+capture zero arguments at the top-level `TypeFormTuple` (see "Terms"), while
+nested tuple, generic, and Callable positions allow an empty capture. Captured
+tuple elements must be finite: an unbounded element such as the element type of
+`tuple[int, ...]` cannot be captured. Captured Callable parameters must be
+simple positional parameters.
+
+**Generic classes.** A pattern class matches only the same generic class, not a
+subclass or an unrelated class with the same shape. Its type arguments are
+matched recursively with the sequence rule. An unparameterized pattern class
+matches any specialization. A tuple pattern additionally distinguishes fixed
+elements from an unbounded element.
+
+**Callables.** `Callable[P, R]` binds `P` to the actual parameter list, then
+matches `R`. A concrete pattern matches parameter categories and types
+positionally; a variadic `TypeVarTuple` captures the remaining simple positional
+parameters. `Callable[..., R]` ignores the parameter list and matches `R`.
+
+**Literals and unions.** Literal values must be identical: `Literal[0]` does not
+match `Literal[False]` or `int`. A union pattern or actual type matches only when
+the two unions are structurally identical; V1 does not distribute variables
+across union members. `Any` and `Unknown` actual values match concrete patterns
+without introducing a binding, while a type-variable pattern binds them like any
+other actual type.
+
+Open type variables and type-variable tuples may be bound during matching; they
+do not make a pattern fail. They make the resulting application open, so
+evaluation keeps it opaque (see "Evaluation in a type position"). Matching never
+guesses a type or performs symbolic substitution.
 
 ### Type function application
 
@@ -358,6 +409,9 @@ A conformance test suite should cover at least:
 
 * single- and multi-argument subscriptions;
 * exact, variadic and recursive overload patterns;
+* interior variadic slots, empty captures in nested positions, and repeated
+  pattern variables (`TypeEq`);
+* nested tuple, generic-class, and Callable structural patterns;
 * type function application and unpacking in `tuple[...]` templates (including
   flattening `tuple[A, *tuple[B, C]]` and expanding the empty tuple);
 * aliases with concrete and open arguments;
@@ -597,11 +651,66 @@ If[IsZero[Succ[Zero]], int, str]   # str
 
 Two consequences of the rules above are worth spelling out. First, an argument
 may itself be an application (`IsZero[Zero]` inside `If`), so arguments are
-evaluated before the outer overload is matched. Second, what makes `If` useful
-is a predicate, and a predicate needs equality. Equality is not available for
-arbitrary types, but it is expressible for any encoding that can be taken apart
-structurally: `Eq[Succ[N], Succ[M]]` reduces to `Eq[N, M]` and ends at the base
-case. Types that share no structure can only be compared by enumeration.
+evaluated before the outer overload is matched. Second, a predicate needs
+equality, and the repeated-variable rule expresses it directly:
+
+```python
+class TypeEq:
+    @overload
+    @classmethod
+    def __class_getitem__[T](
+        cls, args: TypeFormTuple[T, T]
+    ) -> TypeForm[Literal[True]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[A, B](
+        cls, args: TypeFormTuple[A, B]
+    ) -> TypeForm[Literal[False]]: ...
+```
+
+The first overload binds `T` to the first argument and accepts the second only
+when it is structurally identical; the second overload is the fallback. Alias
+targets are normalized, so `TypeEq[Some, tuple[A, B, C]]` is true when `Some`
+expands to that tuple. Equality of encoded values remains useful for recursion
+(`Eq[Succ[N], Succ[M]]` reduces to `Eq[N, M]`), but the repeated-variable rule
+is the general primitive.
+
+### Structural selection
+
+A nested tuple pattern and the same sequence rule implement C++-style index
+selection (`Get` is the tuple-index type function used in the Peano examples):
+
+```python
+class Select:
+    @overload
+    @classmethod
+    def __class_getitem__[*Values](
+        cls, args: TypeFormTuple[tuple[()], *Values]
+    ) -> TypeForm[tuple[()]]: ...
+
+    @overload
+    @classmethod
+    def __class_getitem__[I, *Idx, T, *Values](
+        cls, args: TypeFormTuple[tuple[I, *Idx], T, *Values]
+    ) -> TypeForm[
+        tuple[Get[I, T, *Values], *Select[tuple[*Idx], T, *Values]]
+    ]: ...
+```
+
+With `Some = tuple[A, B, C]`, the first argument is matched against
+`tuple[I, *Idx]`, binding `I = Literal[2]` and `Idx = tuple[Literal[0]]`; the
+remaining arguments are captured by `*Values`. The payload applies `Get`, then
+recurses on the empty index tuple, where the first overload terminates:
+
+```python
+Select[tuple[Literal[2], Literal[0]], *Some]
+# -> tuple[C, A]
+```
+
+This is the direct analogue of an unrolled `std::index_sequence` loop and shows
+why nested sequence matching and a fixed, ordered matching relation are both
+required.
 
 ## Backward Compatibility
 
@@ -648,7 +757,9 @@ This draft is accompanied by a proof-of-concept mypy plugin. It:
 
 * recognises type function classes structurally by their `TypeForm`-returning
   `__class_getitem__` overloads;
-* matches the `TypeForm[T]` and `TypeFormTuple[...]` patterns;
+* matches `TypeForm[T]` and `TypeFormTuple[...]`, including nested tuple,
+  generic-class and Callable patterns, repeated variables, and interior
+  variadic captures;
 * performs substitution, type function application, tuple-template unpacking and
   alias-use normalization;
 * supports concrete applications and keeps open applications opaque;
@@ -663,10 +774,17 @@ Being a plugin, it cannot defer annotations, so it supports only the
 recommended arrangement in "Definition order" and reports an error when a
 signature is not analyzed yet. A core implementation would defer instead.
 
-The plugin is evidence that the rule is implementable; a PEP needs a core
-implementation in at least one major checker (and ideally a second). PEP 747 is
-Final and already implemented by both mypy and Pyright, so the `TypeForm`
-foundation exists; what this PEP adds is the evaluation rule on top of it.
+The `pyright-dtf` prototype implements the same structural matching relation
+inside Pyright's evaluator. Its reference fuel policy allows 4096 application
+steps by default (overridable through
+`PYRIGHT_DTF_TYPE_FUNCTION_STEP_LIMIT`) and also bounds recursive evaluation
+depth; these values are implementation policy, not PEP requirements.
+
+The plugin and the Pyright prototype are evidence that the rule is
+implementable; a PEP needs a core implementation in at least one major checker
+(and ideally a second). PEP 747 is Final and already implemented by both mypy
+and Pyright, so the `TypeForm` foundation exists; what this PEP adds is the
+evaluation rule on top of it.
 
 ## Rejected Ideas
 
